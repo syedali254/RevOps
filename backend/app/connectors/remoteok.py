@@ -289,11 +289,15 @@ class RemoteOKConnector(BaseConnector):
                     if "remote" not in location_lower and "worldwide" not in location_lower:
                         continue
 
-            # Build candidate
+            # Build candidate — never treat an ATS/job-board host as the company's own domain
+            from .entity_hygiene import extract_ats_from_text_or_url, is_aggregator_domain
+
             domain = None
-            # Try to extract domain from apply_url or company name heuristic
+            ats_hints = extract_ats_from_text_or_url(job.apply_url or "")
             if job.apply_url:
-                domain = self._extract_domain(job.apply_url)
+                extracted = self._extract_domain(job.apply_url)
+                if extracted and not is_aggregator_domain(extracted):
+                    domain = extracted
 
             # Combine tags from all jobs for this company
             all_tags = set()
@@ -321,6 +325,7 @@ class RemoteOKConnector(BaseConnector):
                     "job_url": job.url,
                     "apply_url": job.apply_url,
                     "posted_date": job.date,
+                    "ats_hints": ats_hints,
                 },
             )
             filtered_companies.append(candidate)

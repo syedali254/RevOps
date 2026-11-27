@@ -155,10 +155,26 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('landing page', () => {
+  it('renders the product landing page with live search, dry-run badge, and workspace CTA', async () => {
+    installFetch({
+      '/api/health': HEALTH,
+      '/api/overview': OVERVIEW,
+      '/api/presets': [],
+      '/api/companies': [],
+    });
+    renderRoute('/');
+
+    expect(await screen.findByText(/Find verified B2B accounts/i)).toBeTruthy();
+    expect(screen.getByText(/dry run — no messages sent/i)).toBeTruthy();
+    expect(screen.getAllByRole('link', { name: /Open Workspace/i }).length).toBeGreaterThan(0);
+  });
+});
+
 describe('application shell', () => {
   it('always shows the dry-run banner and primary navigation', async () => {
     installFetch({ '/api/health': HEALTH, '/api/overview': OVERVIEW });
-    renderRoute('/');
+    renderRoute('/overview');
 
     const banner = await screen.findByText(/dry run — no messages sent/i);
     expect(banner).toBeTruthy();
@@ -175,7 +191,7 @@ describe('application shell', () => {
         throw new TypeError('Failed to fetch');
       }),
     );
-    renderRoute('/');
+    renderRoute('/overview');
 
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByText(/Cannot reach the backend/i)).toBeTruthy();
@@ -186,7 +202,7 @@ describe('application shell', () => {
 describe('overview page', () => {
   it('renders counts and source health from the API payload', async () => {
     installFetch({ '/api/health': HEALTH, '/api/overview': OVERVIEW });
-    renderRoute('/');
+    renderRoute('/overview');
 
     expect(await screen.findByText('Campaigns')).toBeTruthy();
     expect(screen.getByText('3 test · 0 retrieved')).toBeTruthy();
@@ -200,7 +216,7 @@ describe('overview page', () => {
 
   it('distinguishes test data from retrieved data', async () => {
     installFetch({ '/api/health': HEALTH, '/api/overview': OVERVIEW });
-    renderRoute('/');
+    renderRoute('/overview');
 
     await screen.findByText(/Run #4/);
     expect(screen.getAllByText(/test data/i).length).toBeGreaterThan(0);

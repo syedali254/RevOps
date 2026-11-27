@@ -1,141 +1,246 @@
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { useState, type FormEvent } from 'react';
+import {
+  Activity,
+  Building2,
+  ClipboardCheck,
+  ExternalLink,
+  LayoutDashboard,
+  Lock,
+  Plus,
+  Search,
+  ShieldCheck,
+  Target,
+} from 'lucide-react';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAsync } from '../hooks/useAsync';
 import { api } from '../lib/api';
-import { Spinner } from './ui';
+import { BrandMark, Button, Spinner } from './ui';
 
-const NAV_ITEMS = [
-  { to: '/', label: 'Overview', end: true },
-  { to: '/campaigns', label: 'Campaigns', end: false },
-  { to: '/review', label: 'Review Queue', end: false },
-  { to: '/runs', label: 'Workflow runs', end: false },
+const NAV_GROUPS = [
+  {
+    label: 'Workspace',
+    items: [
+      { to: '/overview', label: 'Overview', end: true, icon: LayoutDashboard },
+      { to: '/leads', label: 'Lead Explorer', end: false, icon: Building2 },
+      { to: '/campaigns', label: 'Campaigns', end: false, icon: Target },
+    ],
+  },
+  {
+    label: 'Verification',
+    items: [
+      { to: '/review', label: 'Review Queue', end: false, icon: ClipboardCheck },
+      { to: '/runs', label: 'Workflow runs', end: false, icon: Activity },
+    ],
+  },
+  {
+    label: 'Governance',
+    items: [
+      { to: '/compliance', label: 'Compliance & Audit', end: false, icon: ShieldCheck },
+    ],
+  },
 ];
 
 function sectionTitle(pathname: string): string {
-  if (pathname === '/') return 'Overview';
+  if (pathname === '/overview') return 'Overview';
+  if (pathname.startsWith('/campaigns') && pathname.includes('/companies/')) return 'Account Cockpit';
+  if (pathname.startsWith('/campaigns') && pathname.includes('/companies')) return 'Lead Explorer';
   if (pathname.startsWith('/campaigns')) return 'Campaigns';
+  if (pathname.startsWith('/caller')) return 'Account Cockpit';
+  if (pathname.startsWith('/leads')) return 'Lead Explorer';
   if (pathname.startsWith('/review')) return 'Review Queue';
-  if (pathname.startsWith('/runs')) return 'Workflow runs';
-  return 'B2B Lead Engine';
+  if (pathname.startsWith('/runs') || pathname.startsWith('/discovery')) return 'Workflow runs';
+  if (pathname.startsWith('/compliance')) return 'Compliance & Audit';
+  return 'LeadEngine';
 }
 
-/** Persistent, full-width reminder that this build cannot send anything. */
+/** Persistent dry-run pill inside the workspace header — always visible, unobtrusive. */
 export function DryRunBanner() {
   return (
     <div
       role="status"
-      className="flex h-8 shrink-0 items-center justify-center border-b border-warn/30 bg-warn-bg px-4"
+      title="Backend enforces DRY_RUN=true. No email, SMS, LinkedIn, or web-form message can be sent."
+      className="inline-flex items-center gap-1.5 rounded-full border border-warn/25 bg-warn-bg px-2.5 py-1 text-[11px] font-semibold tracking-wide text-warn"
     >
-      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-warn">
-        Dry run — no messages sent
-      </span>
+      <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+      <span className="uppercase">Dry run — no messages sent</span>
     </div>
-  );
-}
-
-function ApiStatus() {
-  const { data, loading, error } = useAsync(() => api.health(), []);
-
-  if (loading) {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs text-ink-subtle">
-        <Spinner />
-        Checking backend
-      </span>
-    );
-  }
-
-  if (error) {
-    return (
-      <span
-        title={error}
-        className="inline-flex items-center gap-1.5 text-xs font-medium text-danger"
-      >
-        <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
-        Backend unreachable
-      </span>
-    );
-  }
-
-  return (
-    <span
-      title={data?.safety.detail}
-      className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-muted"
-    >
-      <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
-      Backend connected · v{data?.version}
-    </span>
   );
 }
 
 export function AppShell() {
   const location = useLocation();
+  const navigate = useNavigate();
+  const [quickSearch, setQuickSearch] = useState('');
   const title = sectionTitle(location.pathname);
 
+  const { data: health, loading: healthLoading, error: healthError } = useAsync(
+    () => api.health(),
+    [],
+  );
+
+  const liveConnectorCount = health
+    ? Object.values(health.connectors || {}).filter((s) => s === 'configured').length
+    : 0;
+  const totalConnectorCount = health ? Object.keys(health.connectors || {}).length : 0;
+
+  function handleQuickSearch(e: FormEvent) {
+    e.preventDefault();
+    const q = quickSearch.trim();
+    navigate(q ? `/leads?q=${encodeURIComponent(q)}` : '/leads');
+  }
+
   return (
-    <div className="flex min-h-screen flex-col">
-      <DryRunBanner />
-
-      <div className="flex min-h-0 flex-1">
-        <aside className="flex w-60 shrink-0 flex-col border-r border-[#1e2330] bg-[#0f1422] text-[#e2e8f0]">
-          <div className="flex h-14 items-center gap-3 border-b border-[#1e2330] px-5">
-            <span
-              aria-hidden="true"
-              className="flex h-7 w-7 items-center justify-center rounded bg-accent-500 text-xs font-bold text-white shadow-sm"
-            >
-              L
-            </span>
-            <div className="flex flex-col">
-              <span className="text-sm font-bold tracking-tight text-white">Lead Engine</span>
-              <span className="text-[10px] text-accent-100 font-mono">B2B Intelligence</span>
+    <div className="flex min-h-screen bg-canvas text-ink">
+      {/* Crisp light sidebar — Hunter.io & Apollo.io aesthetic */}
+      <aside className="flex w-60 shrink-0 flex-col border-r border-line bg-surface">
+        <div className="flex h-14 items-center justify-between border-b border-line px-4">
+          <Link to="/" className="flex items-center gap-2.5 text-ink no-underline">
+            <BrandMark size={28} />
+            <div className="flex flex-col leading-none">
+              <span className="font-[family-name:var(--font-display)] text-[15px] font-bold tracking-tight text-ink">
+                LeadEngine
+              </span>
+              <span className="mt-0.5 text-[10px] font-medium text-ink-subtle">
+                Sales Intelligence
+              </span>
             </div>
-          </div>
+          </Link>
+        </div>
 
-          <nav className="flex-1 px-3 py-4" aria-label="Primary">
-            <ul className="space-y-1">
-              {NAV_ITEMS.map((item) => (
-                <li key={item.to}>
-                  <NavLink
-                    to={item.to}
-                    end={item.end}
-                    className={({ isActive }) =>
-                      `relative flex items-center rounded-md px-3 py-2 text-sm font-medium transition-all ${
-                        isActive
-                          ? 'bg-accent-600 text-white shadow-xs'
-                          : 'text-[#94a3b8] hover:bg-[#1a2030] hover:text-white'
-                      }`
-                    }
-                  >
-                    {item.label}
-                  </NavLink>
-                </li>
-              ))}
-            </ul>
-          </nav>
-
-          <div className="border-t border-[#1e2330] bg-[#0c101c] px-5 py-4">
-            <div className="flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-ok animate-pulse" />
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8]">
-                Engine Status
+        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4" aria-label="Primary">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label}>
+              <p className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-ink-subtle">
+                {group.label}
               </p>
+              <ul className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <li key={item.to}>
+                      <NavLink
+                        to={item.to}
+                        end={item.end}
+                        className={({ isActive }) =>
+                          `flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors ${
+                            isActive
+                              ? 'bg-accent-50 text-accent-700 font-semibold'
+                              : 'text-ink-muted hover:bg-surface-muted hover:text-ink'
+                          }`
+                        }
+                      >
+                        {({ isActive }) => (
+                          <>
+                            <Icon
+                              className={`h-4 w-4 shrink-0 ${
+                                isActive ? 'text-accent-600' : 'text-ink-subtle'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>{item.label}</span>
+                          </>
+                        )}
+                      </NavLink>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
-            <p className="mt-1 text-xs leading-relaxed text-[#64748b]">
-              Live Tavily, Exa & Groq AI active.
+          ))}
+        </nav>
+
+        {/* Compact system status footer */}
+        <div className="border-t border-line p-3">
+          <div className="rounded-lg border border-line bg-surface-muted/80 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    healthError ? 'bg-danger' : healthLoading ? 'bg-amber-500' : 'bg-ok'
+                  }`}
+                />
+                <span className="text-[11px] font-semibold text-ink">
+                  {healthError ? 'Backend offline' : healthLoading ? 'Connecting…' : 'Engine live'}
+                </span>
+              </div>
+              {health ? (
+                <span className="font-mono text-[10px] text-ink-subtle">v{health.version}</span>
+              ) : null}
+            </div>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-ink-subtle">
+              {healthError
+                ? 'Start FastAPI on port 8000'
+                : health
+                  ? `${liveConnectorCount}/${totalConnectorCount} source groups · ${
+                      health.ai?.status === 'configured'
+                        ? (health.ai.provider ?? 'Groq AI')
+                        : 'Template AI'
+                    }`
+                  : 'Checking connectors…'}
             </p>
           </div>
-        </aside>
-
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line bg-surface px-6">
-            <p className="text-sm font-semibold">{title}</p>
-            <ApiStatus />
-          </header>
-
-          <main className="min-w-0 flex-1 px-6 py-6">
-            <Outlet />
-          </main>
+          <Link
+            to="/"
+            className="mt-2 flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-subtle transition-colors hover:bg-surface-muted hover:text-ink"
+          >
+            <span>Product home</span>
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+          </Link>
         </div>
+      </aside>
+
+      {/* Main Workspace Column */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line bg-surface/95 px-6 backdrop-blur-sm">
+          <div className="flex min-w-0 flex-1 items-center gap-5">
+            <span className="shrink-0 text-sm font-semibold text-ink">{title}</span>
+            <form onSubmit={handleQuickSearch} className="hidden max-w-sm flex-1 sm:block">
+              <div className="relative flex items-center">
+                <Search
+                  className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-subtle"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={quickSearch}
+                  onChange={(e) => setQuickSearch(e.target.value)}
+                  placeholder="Search accounts, domains, or stacks…"
+                  aria-label="Quick search leads"
+                  className="h-8 w-full rounded-lg border border-line bg-surface-muted/80 pl-8 pr-3 text-xs text-ink placeholder:text-ink-subtle transition-colors focus:border-accent-600 focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent-600/15"
+                />
+              </div>
+            </form>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-3">
+            <DryRunBanner />
+            {healthLoading ? (
+              <span className="hidden items-center gap-1.5 text-xs text-ink-subtle md:inline-flex">
+                <Spinner />
+                Checking
+              </span>
+            ) : healthError ? (
+              <span
+                title={healthError}
+                className="hidden items-center gap-1.5 text-xs font-medium text-danger md:inline-flex"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
+                Offline
+              </span>
+            ) : null}
+            <Link to="/campaigns">
+              <Button variant="primary" size="sm">
+                <Plus className="h-3.5 w-3.5" />
+                New campaign
+              </Button>
+            </Link>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-[1440px] min-w-0 flex-1 px-6 py-6">
+          <Outlet />
+        </main>
       </div>
     </div>
   );

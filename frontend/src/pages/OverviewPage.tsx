@@ -1,3 +1,4 @@
+import { ArrowRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 import { api } from '../lib/api';
@@ -29,12 +30,18 @@ function Stat({
   tone?: 'ok' | 'warn' | 'danger';
 }) {
   const valueTone =
-    tone === 'ok' ? 'text-ok' : tone === 'warn' ? 'text-warn' : tone === 'danger' ? 'text-danger' : 'text-ink';
+    tone === 'ok'
+      ? 'text-ok'
+      : tone === 'warn'
+        ? 'text-warn'
+        : tone === 'danger'
+          ? 'text-danger'
+          : 'text-ink';
   return (
-    <div className="rounded-lg border border-line bg-surface px-4 py-3.5 shadow-xs">
-      <p className="text-xs font-medium uppercase tracking-wide text-ink-subtle">{label}</p>
-      <p className={`mt-1.5 text-2xl font-semibold leading-none ${valueTone}`}>{value}</p>
-      {note ? <p className="mt-1.5 text-xs text-ink-subtle">{note}</p> : null}
+    <div className="rounded-xl border border-line bg-surface px-5 py-4 shadow-xs">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">{label}</p>
+      <p className={`mt-2 text-2xl font-bold tabular-nums leading-none ${valueTone}`}>{value}</p>
+      {note ? <p className="mt-2 text-xs text-ink-subtle">{note}</p> : null}
     </div>
   );
 }
@@ -43,11 +50,11 @@ function RecentRuns({ runs }: { runs: WorkflowRun[] }) {
   if (runs.length === 0) {
     return (
       <p className="text-sm text-ink-muted">
-        No workflow runs yet. Create a campaign, then start a run from{' '}
-        <Link to="/runs" className="font-medium text-accent-600 hover:underline">
-          Workflow runs
-        </Link>
-        .
+        No workflow runs yet. Pick a 1-click industry preset on{' '}
+        <Link to="/campaigns" className="font-medium text-accent-600 hover:underline">
+          Campaigns
+        </Link>{' '}
+        to launch a live pipeline.
       </p>
     );
   }
@@ -58,10 +65,16 @@ function RecentRuns({ runs }: { runs: WorkflowRun[] }) {
         <li key={run.id} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
           <div className="min-w-0">
             <Link
-              to={`/runs/${run.id}`}
+              to={run.run_type === 'discovery' ? `/discovery/${run.id}` : `/runs/${run.id}`}
               className="block truncate text-sm font-medium text-ink hover:text-accent-600"
             >
-              Run #{run.id} · {run.company_name ?? 'Unknown company'}
+              Run #{run.id} ·{' '}
+              {run.company_name ??
+                (run.run_type === 'full_pipeline'
+                  ? 'Full campaign pipeline'
+                  : run.run_type === 'discovery'
+                    ? 'Multi-source discovery'
+                    : 'Unknown company')}
             </Link>
             <p className="mt-0.5 truncate text-xs text-ink-subtle">
               {run.campaign_name ?? 'Unknown campaign'} · {formatDateTime(run.started_at)}
@@ -83,7 +96,7 @@ export function OverviewPage() {
   if (loading) return <LoadingState label="Loading overview…" />;
   if (error || !data) return <ErrorState message={error ?? 'No data returned.'} onRetry={reload} />;
 
-  const { counts, safety, sources, recent_runs, next_actions } = data;
+  const { counts, safety, sources, recent_runs, next_actions, usage } = data;
   const reviewCount = counts.runs_by_status.needs_review ?? 0;
   const failedCount = counts.runs_by_status.failed ?? 0;
 
@@ -91,17 +104,27 @@ export function OverviewPage() {
     <>
       <PageHeader
         title="Overview"
-        description="Live counts from the local database. Nothing here is mocked: every number comes from the API."
+        description="Live pipeline telemetry from the local database. Every metric, score, and source check is backed by real persisted records."
+        actions={
+          <Link to="/campaigns">
+            <Button variant="primary">Launch campaign</Button>
+          </Link>
+        }
       />
 
       <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
-        <Stat label="Campaigns" value={counts.campaigns} note="Saved target profiles" />
+        <Stat label="Campaigns" value={counts.campaigns} note="Saved ICP profiles" />
         <Stat
           label="Companies"
           value={counts.companies}
           note={`${counts.test_companies} test · ${counts.retrieved_companies} retrieved`}
         />
-        <Stat label="Workflow runs" value={counts.runs} note="LangGraph executions" />
+        <Stat
+          label="Call-ready leads"
+          value={counts.call_ready_companies ?? 0}
+          note={`${counts.qualified_companies ?? 0} qualified · ${counts.approved_companies ?? 0} approved`}
+          tone={(counts.call_ready_companies ?? 0) > 0 ? 'ok' : undefined}
+        />
         <Stat
           label="Needs attention"
           value={reviewCount + failedCount}
@@ -110,10 +133,44 @@ export function OverviewPage() {
         />
       </div>
 
+      {/* Pipeline Funnel Strip */}
+      <Panel
+        title="Sales Intelligence Funnel"
+        description="Accounts advance only after evidence corroboration, deterministic scoring, and human approval."
+        className="mt-5"
+        actions={
+          <Link to="/leads" className="inline-flex items-center gap-1 text-xs font-medium text-accent-600 hover:underline">
+            Open Lead Workspace <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
+        }
+      >
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          {[
+            { label: 'Total Accounts', val: counts.companies, to: '/leads' },
+            { label: 'Qualified', val: counts.qualified_companies ?? 0, to: '/leads?status=qualified', tone: 'text-ok' },
+            { label: 'In Review', val: counts.needs_review_companies ?? 0, to: '/review', tone: 'text-warn' },
+            { label: 'Approved', val: counts.approved_companies ?? 0, to: '/leads?status=call_ready', tone: 'text-accent-600' },
+            { label: 'Call Ready', val: counts.call_ready_companies ?? 0, to: '/leads?status=call_ready', tone: 'text-ok' },
+            { label: 'DNC Blocked', val: counts.blocked_companies ?? 0, to: '/compliance', tone: 'text-danger' },
+          ].map((stage) => (
+            <Link
+              key={stage.label}
+              to={stage.to}
+              className="rounded-md border border-line bg-surface-muted px-3.5 py-3 transition-colors hover:border-accent-500/40 hover:bg-surface"
+            >
+              <p className="text-[11px] font-medium uppercase tracking-wide text-ink-subtle">{stage.label}</p>
+              <p className={`mt-1 text-xl font-semibold tabular-nums ${stage.tone ?? 'text-ink'}`}>
+                {stage.val}
+              </p>
+            </Link>
+          ))}
+        </div>
+      </Panel>
+
       <div className="mt-5 grid gap-5 lg:grid-cols-3">
         <Panel
           title="Recent workflow activity"
-          description="Newest first"
+          description="LangGraph executions, newest first"
           className="lg:col-span-2"
         >
           <RecentRuns runs={recent_runs} />
@@ -126,7 +183,7 @@ export function OverviewPage() {
                 <li key={action} className="flex gap-2.5">
                   <span
                     aria-hidden="true"
-                    className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-ink-subtle"
+                    className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent-600"
                   />
                   <span>{action}</span>
                 </li>
@@ -155,6 +212,22 @@ export function OverviewPage() {
                   {safety.send_implemented ? 'Yes' : 'No — blocked in code'}
                 </dd>
               </div>
+              {usage ? (
+                <>
+                  <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
+                    <dt className="text-ink-muted">Free-tier spend</dt>
+                    <dd className="font-mono text-xs font-semibold text-ok">
+                      $0.00 (est. scale ${usage.projected_scale_cost_usd.toFixed(4)})
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <dt className="text-ink-muted">AI & HTTP cache</dt>
+                    <dd className="font-mono text-xs text-ink">
+                      {usage.ai_calls_total} AI ({usage.ai_calls_cached} cached) · {usage.http_cache.active_entries} cached HTTP
+                    </dd>
+                  </div>
+                </>
+              ) : null}
             </dl>
             <p className="mt-3 border-t border-line pt-3 text-xs leading-relaxed text-ink-subtle">
               {safety.detail}
@@ -165,7 +238,7 @@ export function OverviewPage() {
 
       <Panel
         title="Source health"
-        description="A source that is unavailable must never look like an empty market."
+        description="Zero-cost public datasets, entity-filtered search, DNS/RDAP fingerprinting, and 5-ATS job boards."
         className="mt-5"
       >
         <Table caption="Source connector health">
@@ -183,25 +256,15 @@ export function OverviewPage() {
               <tr key={source.key} className="hover:bg-surface-muted">
                 <TD className="font-medium text-ink">{source.label}</TD>
                 <TD className="capitalize">{source.role}</TD>
-                <TD>{source.provider ?? '—'}</TD>
+                <TD className="text-xs">{source.provider ?? '—'}</TD>
                 <TD>
                   <StatusPill status={source.status} />
                 </TD>
-                <TD className="text-xs">{source.detail}</TD>
+                <TD className="text-xs text-ink-muted">{source.detail}</TD>
               </tr>
             ))}
           </tbody>
         </Table>
-        <div className="mt-4 flex items-center justify-between gap-4">
-          <p className="text-xs text-ink-subtle">
-            Connectors are listed with an explicit status rather than being hidden.
-          </p>
-          <Link to="/campaigns">
-            <Button size="sm" variant="secondary">
-              Go to campaigns
-            </Button>
-          </Link>
-        </div>
       </Panel>
 
       <p className="mt-5 text-xs text-ink-subtle">

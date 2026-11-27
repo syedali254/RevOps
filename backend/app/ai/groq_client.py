@@ -1,4 +1,12 @@
-"""Groq API client with async support, retries, caching, and cost tracking."""
+"""Token-aware Multi-Model Groq API client with SQLite caching, failover, and usage logging.
+
+Groq's free tier enforces isolated per-model rate limits (typically 30 RPM, 1,000 RPD,
+and 8,000 TPM per model). This client:
+1. Caches prompt completions in SQLite `http_cache` by content hash (0 tokens on repeat runs).
+2. Rotates cleanly across isolated free-tier model buckets on 429/413/model errors.
+3. Strips markdown JSON fences before Pydantic validation.
+4. Persists real token, latency, and cost telemetry to the `ai_usage` table.
+"""
 
 from __future__ import annotations
 
@@ -6,24 +14,24 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache
-from typing import Any, Optional, Type, TypeVar
+from typing import Any, Literal, Optional, Type, TypeVar
 
 from groq import AsyncGroq
-from groq.types.chat import ChatCompletion
 from pydantic import BaseModel, ValidationError
 
-from ..config import get_settings
+from ..cache import cache_get, cache_set, get_rate_limiter
+from ..db import session_scope
+from ..models import AiUsageLog
 
 T = TypeVar("T", bound="BaseModel")
 
 
 @dataclass
 class GroqUsage:
-    """Token usage and cost information."""
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
@@ -33,301 +41,372 @@ class GroqUsage:
 
 @dataclass
 class GroqResponse:
-    """Structured response from Groq API."""
     content: str
     usage: GroqUsage
     model: str
     finish_reason: str
+    cached: bool = False
 
 
-# Groq pricing (per 1M tokens) - update as needed
+# Estimated production pricing ($ per 1M tokens) for ROI projection — Free tier costs $0.00
 GROQ_PRICING = {
-    "llama-3.1-70b-versatile": {"input": 0.59, "output": 0.79},  # per 1M tokens
-    "llama-3.1-8b-instant": {"input": 0.05, "output": 0.08},
+    "openai/gpt-oss-120b": {"input": 0.15, "output": 0.60},
+    "openai/gpt-oss-20b": {"input": 0.08, "output": 0.30},
+    "qwen/qwen3.8-27b": {"input": 0.25, "output": 0.55},
+    "qwen/qwen3-32b": {"input": 0.29, "output": 0.59},
     "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79},
-    "llama-3.3-70b-instruct": {"input": 0.59, "output": 0.79},
-    "meta-llama/llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79},
-    "mixtral-8x7b-32768": {"input": 0.27, "output": 0.27},
+    "llama-3.1-8b-instant": {"input": 0.05, "output": 0.08},
 }
+
+# Isolated free-tier model buckets by workload tier
+MODEL_POOLS: dict[str, list[str]] = {
+    "reasoning": [
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+    ],
+    "fast": [
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+        "llama-3.1-8b-instant",
+    ],
+}
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_text(raw: str) -> str:
+    text = _THINK_TAG_RE.sub("", (raw or "")).strip()
+    m = _CODE_FENCE_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        return text[start : end + 1]
+    return text
 
 
 class GroqService:
-    """Async Groq client with retries, caching, and cost tracking."""
+    """Async multi-model Groq client with SQLite cache, failover, and usage logging."""
 
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "openai/gpt-oss-120b",
-        temperature: float = 0.1,
-        max_tokens: int = 4096,
-        max_retries: int = 3,
-        base_delay: float = 1.0,
-        max_delay: float = 30.0,
-        cache_ttl: int = 3600,  # 1 hour
+        model: Optional[str] = None,
+        temperature: float = 0.15,
+        max_tokens: int = 2400,
+        max_retries: int = 2,
+        cache_ttl: int = 24 * 3600,
     ):
-        self.api_key = api_key or os.getenv("GROQ_API_KEY", "").strip()
-        self.model = model
+        self.api_key = (api_key or os.getenv("GROQ_API_KEY", "")).strip()
+        self.model = model or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_retries = max_retries
-        self.base_delay = base_delay
-        self.max_delay = max_delay
         self.cache_ttl = cache_ttl
 
         if not self.api_key:
             raise ValueError("GROQ_API_KEY not configured")
 
-        self.client = AsyncGroq(api_key=self.api_key)
-        self._cache: dict[str, tuple[Any, float]] = {}
-        self._usage_log: list[dict] = []
+        self._usage_log: list[dict[str, Any]] = []
+        self._unavailable_models: set[str] = set()
 
-    def _cache_key(self, messages: list[dict], **kwargs) -> str:
-        """Generate cache key from messages and parameters."""
-        key_data = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            **kwargs,
-        }
-        return hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()
+    def _pool_for(self, tier: Literal["reasoning", "fast"]) -> list[str]:
+        pool = list(MODEL_POOLS.get(tier, MODEL_POOLS["reasoning"]))
+        if tier == "reasoning" and self.model and self.model not in pool:
+            pool.insert(0, self.model)
+        elif tier == "reasoning" and self.model in pool:
+            pool.remove(self.model)
+            pool.insert(0, self.model)
+        available = [m for m in pool if m not in self._unavailable_models]
+        return available or pool
 
-    def _get_cached(self, key: str) -> Optional[Any]:
-        """Get cached response if not expired."""
-        if key in self._cache:
-            value, timestamp = self._cache[key]
-            if time.time() - timestamp < self.cache_ttl:
-                return value
-            del self._cache[key]
-        return None
+    def _cache_key(self, tier: str, messages: list[dict[str, Any]], max_tokens: int) -> str:
+        key_data = {"tier": tier, "messages": messages, "max_tokens": max_tokens}
+        return "groq:" + hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()
 
-    def _set_cache(self, key: str, value: Any) -> None:
-        """Set cache entry with timestamp."""
-        self._cache[key] = (value, time.time())
+    def _calculate_cost(self, model: str, usage: GroqUsage) -> float:
+        pricing = GROQ_PRICING.get(model, {"input": 0.15, "output": 0.60})
+        return (usage.prompt_tokens / 1_000_000) * pricing["input"] + (
+            usage.completion_tokens / 1_000_000
+        ) * pricing["output"]
 
-    def _calculate_cost(self, usage: GroqUsage) -> float:
-        """Calculate estimated cost in USD."""
-        pricing = GROQ_PRICING.get(self.model, {"input": 0.0, "output": 0.0})
-        input_cost = (usage.prompt_tokens / 1_000_000) * pricing["input"]
-        output_cost = (usage.completion_tokens / 1_000_000) * pricing["output"]
-        return input_cost + output_cost
-
-    def _log_usage(self, operation: str, usage: GroqUsage, latency_ms: int, success: bool, error: Optional[str] = None) -> None:
-        """Log usage for monitoring."""
-        self._usage_log.append({
+    def _persist_usage(
+        self,
+        *,
+        operation: str,
+        model: str,
+        usage: GroqUsage,
+        latency_ms: int,
+        success: bool,
+        cached: bool = False,
+        company_id: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "operation": operation,
-            "model": self.model,
+            "model": model,
             "prompt_tokens": usage.prompt_tokens,
             "completion_tokens": usage.completion_tokens,
             "total_tokens": usage.total_tokens,
             "estimated_cost_usd": usage.estimated_cost_usd,
             "latency_ms": latency_ms,
+            "cached": cached,
             "success": success,
             "error": error,
-        })
-
-    async def _completion_with_retry(
-        self,
-        messages: list[dict],
-        temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None,
-        **kwargs
-    ) -> ChatCompletion:
-        """Execute completion with exponential backoff retry."""
-        last_exception = None
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=temperature if temperature is not None else self.temperature,
-                    max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
-                    **kwargs
+        }
+        self._usage_log.append(entry)
+        try:
+            with session_scope() as db:
+                db.add(
+                    AiUsageLog(
+                        company_id=company_id,
+                        provider="groq",
+                        model_name=model,
+                        operation_type=operation,
+                        prompt_tokens=usage.prompt_tokens,
+                        completion_tokens=usage.completion_tokens,
+                        total_tokens=usage.total_tokens,
+                        estimated_cost_usd=usage.estimated_cost_usd,
+                        latency_ms=latency_ms,
+                        cached=cached,
+                        success=success,
+                        error_message=error[:500] if error else None,
+                    )
                 )
-                return response
-            except Exception as e:
-                last_exception = e
-                if attempt < self.max_retries:
-                    delay = min(self.base_delay * (2 ** attempt), self.max_delay)
-                    await asyncio.sleep(delay)
-                else:
-                    break
-
-        raise last_exception
+        except Exception:
+            pass
 
     async def complete(
         self,
-        messages: list[dict],
+        messages: list[dict[str, Any]],
+        *,
+        tier: Literal["reasoning", "fast"] = "reasoning",
+        operation: str = "completion",
+        company_id: Optional[int] = None,
         use_cache: bool = True,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
-        **kwargs
+        json_mode: bool = False,
     ) -> GroqResponse:
-        """Execute chat completion with optional caching."""
-        start_time = time.time()
+        tok_limit = max_tokens or self.max_tokens
+        temp = self.temperature if temperature is None else temperature
+        cache_k = self._cache_key(tier, messages, tok_limit)
 
-        cache_key = self._cache_key(messages, **kwargs) if use_cache else None
+        if use_cache:
+            cached = cache_get(cache_k)
+            if cached and isinstance(cached.get("payload"), dict):
+                p = cached["payload"]
+                usage = GroqUsage(
+                    prompt_tokens=int(p.get("prompt_tokens", 0)),
+                    completion_tokens=int(p.get("completion_tokens", 0)),
+                    total_tokens=int(p.get("total_tokens", 0)),
+                    estimated_cost_usd=0.0,
+                    latency_ms=0,
+                )
+                self._persist_usage(
+                    operation=operation,
+                    model=p.get("model", self.model),
+                    usage=usage,
+                    latency_ms=0,
+                    success=True,
+                    cached=True,
+                    company_id=company_id,
+                )
+                return GroqResponse(
+                    content=p.get("content", ""),
+                    usage=usage,
+                    model=p.get("model", self.model),
+                    finish_reason=p.get("finish_reason", "stop"),
+                    cached=True,
+                )
 
-        if use_cache and cache_key:
-            cached = self._get_cached(cache_key)
-            if cached:
-                return cached
+        last_error: Optional[Exception] = None
+        candidates = self._pool_for(tier)
 
-        try:
-            response = await self._completion_with_retry(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                **kwargs
-            )
-        except Exception as e:
-            latency_ms = int((time.time() - start_time) * 1000)
-            usage = GroqUsage(latency_ms=latency_ms)
-            self._log_usage("completion", usage, latency_ms, False, str(e))
-            raise
+        # Fresh AsyncGroq per event loop so asyncio.run() calls in sync LangGraph nodes never fail with closed loop
+        async with AsyncGroq(api_key=self.api_key) as client:
+            for model_id in candidates:
+                use_json_format = json_mode
+                for attempt in range(2):
+                    start_ts = time.time()
+                    try:
+                        await get_rate_limiter().wait("groq")
+                        is_reasoning_model = model_id.startswith("openai/gpt-oss") or "qwen3" in model_id
+                        effective_max_tokens = max(tok_limit, 2800) if (is_reasoning_model and json_mode) else tok_limit
+                        kwargs: dict[str, Any] = {
+                            "model": model_id,
+                            "messages": messages,
+                            "temperature": temp,
+                            "max_tokens": effective_max_tokens,
+                        }
+                        if model_id.startswith("openai/gpt-oss"):
+                            kwargs["reasoning_effort"] = "low"
+                        if use_json_format:
+                            kwargs["response_format"] = {"type": "json_object"}
+                        resp = await client.chat.completions.create(**kwargs)
+                        latency_ms = int((time.time() - start_ts) * 1000)
+                        u = resp.usage
+                        usage = GroqUsage(
+                            prompt_tokens=u.prompt_tokens if u else 0,
+                            completion_tokens=u.completion_tokens if u else 0,
+                            total_tokens=u.total_tokens if u else 0,
+                            latency_ms=latency_ms,
+                        )
+                        usage.estimated_cost_usd = self._calculate_cost(model_id, usage)
+                        content = (resp.choices[0].message.content or "").strip()
+                        finish_reason = resp.choices[0].finish_reason or "stop"
 
-        latency_ms = int((time.time() - start_time) * 1000)
+                        if use_cache and content:
+                            cache_set(
+                                cache_k,
+                                "groq",
+                                f"groq://{model_id}/{operation}",
+                                {
+                                    "content": content,
+                                    "model": resp.model or model_id,
+                                    "finish_reason": finish_reason,
+                                    "prompt_tokens": usage.prompt_tokens,
+                                    "completion_tokens": usage.completion_tokens,
+                                    "total_tokens": usage.total_tokens,
+                                },
+                                ttl_seconds=self.cache_ttl,
+                            )
+                        self._persist_usage(
+                            operation=operation,
+                            model=resp.model or model_id,
+                            usage=usage,
+                            latency_ms=latency_ms,
+                            success=True,
+                            cached=False,
+                            company_id=company_id,
+                        )
+                        return GroqResponse(
+                            content=content,
+                            usage=usage,
+                            model=resp.model or model_id,
+                            finish_reason=finish_reason,
+                            cached=False,
+                        )
+                    except Exception as exc:
+                        last_error = exc
+                        err_str = str(exc)
+                        latency_ms = int((time.time() - start_ts) * 1000)
+                        self._persist_usage(
+                            operation=operation,
+                            model=model_id,
+                            usage=GroqUsage(latency_ms=latency_ms),
+                            latency_ms=latency_ms,
+                            success=False,
+                            company_id=company_id,
+                            error=err_str,
+                        )
+                        if "model_not_found" in err_str or "does not exist" in err_str:
+                            self._unavailable_models.add(model_id)
+                            break
+                        if use_json_format and attempt == 0 and "json_validate_failed" in err_str:
+                            # Retry once without strict server-side JSON validator; our parser strips fences/think tags
+                            use_json_format = False
+                            await asyncio.sleep(0.2)
+                            continue
+                        # Rotate immediately to the next isolated model bucket on 429/413/400
+                        await asyncio.sleep(0.3)
+                        break
 
-        # Extract usage
-        usage_data = response.usage
-        usage = GroqUsage(
-            prompt_tokens=usage_data.prompt_tokens if usage_data else 0,
-            completion_tokens=usage_data.completion_tokens if usage_data else 0,
-            total_tokens=usage_data.total_tokens if usage_data else 0,
-        )
-        usage.estimated_cost_usd = self._calculate_cost(usage)
-        usage.latency_ms = latency_ms
-
-        content = response.choices[0].message.content or ""
-        finish_reason = response.choices[0].finish_reason or "unknown"
-
-        response_obj = GroqResponse(
-            content=content,
-            usage=usage,
-            model=response.model,
-            finish_reason=finish_reason,
-        )
-
-        if use_cache and cache_key:
-            self._set_cache(cache_key, response_obj)
-
-        self._log_usage("completion", usage, latency_ms, True)
-
-        return response_obj
+        raise last_error or RuntimeError("All Groq model buckets failed")
 
     async def structured_completion(
         self,
-        messages: list[dict],
+        messages: list[dict[str, Any]],
         response_model: Type[T],
+        *,
+        tier: Literal["reasoning", "fast"] = "reasoning",
+        operation: str = "structured",
+        company_id: Optional[int] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         use_cache: bool = True,
-    ) -> T:
-        """Execute completion with JSON schema validation."""
+    ) -> tuple[T, GroqResponse]:
+        """Execute completion with strict JSON fence stripping & Pydantic validation."""
         schema = response_model.model_json_schema()
-        
-        messages_with_schema = messages + [{
-            "role": "system",
-            "content": f"Respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2)}"
-        }]
+        messages_with_schema = messages + [
+            {
+                "role": "system",
+                "content": (
+                    "Return ONLY a single valid JSON object matching this JSON schema "
+                    "(no markdown fences, no commentary):\n"
+                    f"{json.dumps(schema)}"
+                ),
+            }
+        ]
 
-        response = await self.complete(
-            messages=messages_with_schema,
-            temperature=temperature or self.temperature,
-            max_tokens=max_tokens or self.max_tokens,
+        resp = await self.complete(
+            messages_with_schema,
+            tier=tier,
+            operation=operation,
+            company_id=company_id,
+            temperature=temperature,
+            max_tokens=max_tokens,
             use_cache=use_cache,
+            json_mode=True,
         )
 
         try:
-            data = json.loads(response.content)
-            return response_model.model_validate(data)
-        except (json.JSONDecodeError, ValidationError) as e:
-            # Try one more time with explicit correction
-            correction_prompt = f"Previous response was invalid JSON. Error: {e}. Please respond with valid JSON only."
-            messages_with_correction = messages + [
-                {"role": "assistant", "content": response.content},
-                {"role": "user", "content": correction_prompt}
+            parsed = json.loads(_extract_json_text(resp.content))
+            return response_model.model_validate(parsed), resp
+        except (json.JSONDecodeError, ValidationError) as err:
+            correction = messages_with_schema + [
+                {"role": "assistant", "content": resp.content[:1500]},
+                {
+                    "role": "user",
+                    "content": f"Fix JSON validation error ({err}) and output ONLY valid JSON.",
+                },
             ]
-            response = await self.complete(
-                messages=messages_with_correction,
-                temperature=temperature or self.temperature,
-                max_tokens=max_tokens or self.max_tokens,
+            resp2 = await self.complete(
+                correction,
+                tier=tier,
+                operation=f"{operation}_retry",
+                company_id=company_id,
+                temperature=0.0,
+                max_tokens=max_tokens,
                 use_cache=False,
+                json_mode=True,
             )
-            data = json.loads(response.content)
-            return response_model.model_validate(data)
+            parsed2 = json.loads(_extract_json_text(resp2.content))
+            return response_model.model_validate(parsed2), resp2
 
-    async def chat_with_tools(
-        self,
-        messages: list[dict],
-        tools: list[dict],
-        max_iterations: int = 5,
-        tool_choice: str = "auto",
-    ) -> dict:
-        """Execute tool-calling loop with max iterations."""
-        iteration = 0
-        current_messages = messages.copy()
-
-        while iteration < max_iterations:
-            response = await self.complete(
-                messages=current_messages,
-                tools=tools,
-                tool_choice=tool_choice,
-                use_cache=False,
-            )
-
-            # Parse tool calls from response
-            # This is simplified - actual implementation depends on Groq's tool calling format
-            # For now, return the response for manual tool handling
-            return {
-                "content": response.content,
-                "tool_calls": getattr(response, "tool_calls", None),
-                "finish_reason": response.finish_reason,
-            }
-
-    def get_usage_stats(self) -> dict:
-        """Get aggregated usage statistics."""
+    def get_usage_stats(self) -> dict[str, Any]:
         total_tokens = sum(u["total_tokens"] for u in self._usage_log)
         total_cost = sum(u["estimated_cost_usd"] for u in self._usage_log)
-        total_latency = sum(u["latency_ms"] for u in self._usage_log)
         successful = sum(1 for u in self._usage_log if u["success"])
-        failed = len(self._usage_log) - successful
-
         return {
             "total_calls": len(self._usage_log),
             "successful_calls": successful,
-            "failed_calls": failed,
+            "failed_calls": len(self._usage_log) - successful,
             "total_tokens": total_tokens,
             "total_estimated_cost_usd": round(total_cost, 6),
-            "average_latency_ms": total_latency / len(self._usage_log) if self._usage_log else 0,
         }
 
-    def clear_cache(self) -> None:
-        """Clear response cache."""
-        self._cache.clear()
 
-    async def close(self) -> None:
-        """Close the HTTP client."""
-        await self.client.close()
-
-
-# Singleton instance
 _groq_service: Optional[GroqService] = None
 
 
 def get_groq_service(
     api_key: Optional[str] = None,
-    model: str = "openai/gpt-oss-120b",
-    temperature: float = 0.1,
-    max_tokens: int = 4096,
+    model: Optional[str] = None,
+    temperature: float = 0.15,
+    max_tokens: int = 2400,
 ) -> GroqService:
-    """Get or create the Groq service singleton."""
     global _groq_service
-    if _groq_service is None:
+    env_key = (api_key or os.getenv("GROQ_API_KEY", "")).strip()
+    if _groq_service is None or _groq_service.api_key != env_key:
         _groq_service = GroqService(
-            api_key=api_key,
+            api_key=env_key,
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
@@ -336,6 +415,5 @@ def get_groq_service(
 
 
 def reset_groq_service() -> None:
-    """Reset the singleton (useful for testing)."""
     global _groq_service
     _groq_service = None

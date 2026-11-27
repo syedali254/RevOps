@@ -1,22 +1,40 @@
-﻿"""SEC EDGAR connector for public company filings.
+﻿"""SEC EDGAR connector for public company filings (cleaned, cached, exact matching).
 
 Docs: https://www.sec.gov/edgar/sec-api-documentation
+Free official US SEC endpoints; requires descriptive User-Agent per SEC fair access policy.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
 
+from ..cache import cache_get, cache_set, get_rate_limiter, make_cache_key
+from .base import (
+    BaseConnector,
+    ConnectorResult,
+    ConnectorRole,
+    ConnectorStatus,
+    DiscoveryQuery,
+    EnrichmentQuery,
+)
+from .entity_hygiene import normalize_domain
+
+
+SEC_BASE_URL = "https://data.sec.gov"
+SEC_SUBMISSIONS_URL = f"{SEC_BASE_URL}/submissions"
+SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+
+_SUFFIX_RE = re.compile(r"\b(inc\.?|llc\.?|ltd\.?|corp\.?|corporation|co\.?|company|holdings|group|plc)\b", re.IGNORECASE)
+
 
 def _parse_filing_date(date_str: str | None) -> datetime | None:
-    """Parse SEC filing date string (YYYY-MM-DD) to datetime."""
     if not date_str:
         return None
     try:
@@ -24,52 +42,31 @@ def _parse_filing_date(date_str: str | None) -> datetime | None:
     except Exception:
         return None
 
-from .base import (
-    BaseConnector,
-    CandidateCompany,
-    ConnectorResult,
-    ConnectorRole,
-    ConnectorStatus,
-    DiscoveryQuery,
-    EnrichmentQuery,
-    is_configured,
-)
 
-
-# SEC EDGAR base URLs
-SEC_BASE_URL = "https://data.sec.gov"
-SEC_SUBMISSIONS_URL = f"{SEC_BASE_URL}/submissions"
-SEC_COMPANY_FACTS_URL = f"{SEC_BASE_URL}/api/xbrl/companyfacts"
-
-
-@dataclass
-class SECFiling:
-    """An SEC filing record."""
-    accession_number: str
-    filing_date: str
-    report_date: Optional[str]
-    form: str
-    primary_document: Optional[str]
-    primary_doc_description: Optional[str]
+def _norm_legal(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", _SUFFIX_RE.sub("", name or "")).strip().lower()
 
 
 class SECEdgarConnector(BaseConnector):
-    """SEC EDGAR connector for public company filings.
+    """SEC EDGAR connector with 24h cached ticker index and exact legal-name matching."""
 
-    Uses official SEC public endpoints. No API key required but requires
-    a descriptive User-Agent per SEC fair access policy.
-    """
+    CACHE_TTL = 24 * 3600
 
     def __init__(
         self,
-        timeout: float = 20.0,
+        timeout: float = 15.0,
         max_retries: int = 2,
-        user_agent: str = "B2BLeadEngine/1.0 (contact@example.com) - SEC EDGAR research",
+        user_agent: Optional[str] = None,
     ):
         super().__init__(api_key=None, timeout=timeout)
         self.max_retries = max_retries
-        self.user_agent = user_agent
+        self.user_agent = (
+            user_agent
+            or os.getenv("SEC_USER_AGENT", "").strip()
+            or "B2BLeadEngine/1.0 (research@b2bleadengine.local)"
+        )
         self._client: Optional[httpx.AsyncClient] = None
+        self._ticker_index: Optional[dict[str, str]] = None
 
     @property
     def source_type(self) -> str:
@@ -81,16 +78,13 @@ class SECEdgarConnector(BaseConnector):
 
     @property
     def role(self) -> ConnectorRole:
-        return ConnectorRole.BOTH  # Can discover (via CIK lookup) and enrich
+        return ConnectorRole.ENRICHMENT
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout),
-                headers={
-                    "Accept": "application/json",
-                    "User-Agent": self.user_agent,
-                },
+                headers={"Accept": "application/json", "User-Agent": self.user_agent},
             )
         return self._client
 
@@ -100,341 +94,174 @@ class SECEdgarConnector(BaseConnector):
             self._client = None
 
     def _normalize_cik(self, cik: str) -> str:
-        """Normalize CIK to 10-digit zero-padded string."""
-        digits = re.sub(r"\D", "", cik)
+        digits = re.sub(r"\D", "", str(cik))
         return digits.zfill(10)
 
-    async def _get_company_cik(self, company_name: str, domain: Optional[str]) -> Optional[str]:
-        """Look up CIK for a company name using SEC's company tickers endpoint."""
-        # SEC provides a static JSON file with all company tickers and CIKs
-        # https://www.sec.gov/files/company_tickers.json
+    async def _load_ticker_index(self) -> dict[str, str]:
+        if self._ticker_index is not None:
+            return self._ticker_index
+
+        cache_k = make_cache_key("sec", SEC_TICKERS_URL)
+        cached = cache_get(cache_k)
+        if cached and isinstance(cached.get("payload"), dict):
+            self._ticker_index = cached["payload"]
+            return self._ticker_index
+
+        index: dict[str, str] = {}
         try:
+            await get_rate_limiter().wait("sec")
             client = await self._get_client()
-            response = await client.get(
-                "https://www.sec.gov/files/company_tickers.json",
-                headers={"User-Agent": self.user_agent},
-            )
-            if response.status_code == 200:
-                data = response.json()
-                # Search for matching company name or ticker
-                name_lower = company_name.lower()
+            resp = await client.get(SEC_TICKERS_URL)
+            if resp.status_code == 200:
+                data = resp.json()
                 for entry in data.values():
                     if isinstance(entry, dict):
-                        title = entry.get("title", "").lower()
-                        ticker = entry.get("ticker", "").lower()
-                        cik = str(entry.get("cik_str", "")).zfill(10)
-                        if (company_name.lower() in title or
-                            title in company_name.lower() or
-                            (entry.get("ticker") and entry["ticker"].lower() == company_name.lower())):
-                            return cik
+                        title_norm = _norm_legal(entry.get("title", ""))
+                        cik = self._normalize_cik(str(entry.get("cik_str", "")))
+                        if title_norm and cik:
+                            index[title_norm] = cik
+                cache_set(cache_k, "sec", SEC_TICKERS_URL, index, ttl_seconds=self.CACHE_TTL)
         except Exception:
             pass
-        return None
+        self._ticker_index = index
+        return index
+
+    async def _get_company_cik(self, company_name: str, domain: Optional[str]) -> Optional[str]:
+        target = _norm_legal(company_name)
+        if not target or len(target) < 3:
+            return None
+        index = await self._load_ticker_index()
+        return index.get(target)
+
+    async def _get_filings(self, cik: str) -> list[dict[str, Any]]:
+        normalized_cik = self._normalize_cik(cik)
+        url = f"{SEC_SUBMISSIONS_URL}/CIK{normalized_cik}.json"
+        cache_k = make_cache_key("sec_filings", url)
+        cached = cache_get(cache_k)
+        if cached and isinstance(cached.get("payload"), list):
+            return cached["payload"]
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                await get_rate_limiter().wait("sec")
+                client = await self._get_client()
+                response = await client.get(url)
+                if response.status_code == 404:
+                    return []
+                if response.status_code in (429, 500, 502, 503):
+                    await asyncio.sleep(2**attempt)
+                    continue
+                response.raise_for_status()
+                data = response.json()
+                filings_data = data.get("filings", {}).get("recent", {})
+                acc_nums = filings_data.get("accessionNumber", [])
+                filings: list[dict[str, Any]] = []
+                for i in range(min(len(acc_nums), 10)):
+                    filings.append({
+                        "accession_number": acc_nums[i],
+                        "filing_date": filings_data["filingDate"][i],
+                        "report_date": filings_data.get("reportDate", [None] * len(acc_nums))[i],
+                        "form": filings_data["form"][i],
+                        "primary_document": filings_data.get("primaryDocument", [None] * len(acc_nums))[i],
+                        "primary_doc_description": filings_data.get("primaryDocDescription", [None] * len(acc_nums))[i],
+                    })
+                cache_set(cache_k, "sec", url, filings, ttl_seconds=self.CACHE_TTL)
+                return filings
+            except Exception:
+                if attempt < self.max_retries:
+                    await asyncio.sleep(2**attempt)
+        return []
 
     async def enrich(self, company_ids: list[int], query: EnrichmentQuery) -> ConnectorResult:
-        """Enrich companies by looking up SEC filings."""
-        from ..models import Company, SourceRecord
         from ..db import session_scope
-
-        request_meta = {
-            "company_ids": company_ids,
-        }
+        from ..models import Company, SourceRecord
 
         if not company_ids:
-            return self._make_result(
-                status=ConnectorStatus.SUCCESS_EMPTY,
-                candidates=[],
-                request_meta=request_meta,
-            )
-
-        enriched_count = 0
-        failed_count = 0
+            return self._make_result(status=ConnectorStatus.SUCCESS_EMPTY)
 
         with session_scope() as db:
             companies = db.query(Company).filter(Company.id.in_(company_ids)).all()
+            targets = [(c.id, c.canonical_name, normalize_domain(c.website_domain)) for c in companies]
 
-            for company in companies:
-                cik = None
-
-                # Try to find CIK
-                cik = await self._get_company_cik(company.canonical_name, company.website_domain)
-
-                if not cik:
+        enriched_count = 0
+        for cid, name, domain in targets:
+            if domain and domain.endswith(".example.com"):
+                with session_scope() as db:
                     db.add(SourceRecord(
-                        company_id=company.id,
+                        company_id=cid,
                         source_type="enrichment",
                         provider="sec",
                         source_url=None,
                         retrieved_at=datetime.now(timezone.utc),
                         status="unsupported",
-                        error_message="Company not found in SEC EDGAR (likely not a public filer)",
+                        error_message="Test fixture domain — skipped SEC lookup",
                     ))
-                    continue
+                continue
 
-                # Fetch recent filings
-                filings = await self._get_filings(cik)
+            cik = await self._get_company_cik(name, domain)
+            if not cik:
+                with session_scope() as db:
+                    db.add(SourceRecord(
+                        company_id=cid,
+                        source_type="enrichment",
+                        provider="sec",
+                        source_url=None,
+                        retrieved_at=datetime.now(timezone.utc),
+                        status="unsupported",
+                        error_message="Private company (no exact SEC EDGAR public filer match)",
+                    ))
+                continue
 
-                if filings:
-                    enriched_count += 1
-                    # Store recent filings as source records
-                    for filing in filings[:10]:  # Limit to 10 most recent
+            filings = await self._get_filings(cik)
+            if filings:
+                enriched_count += 1
+                with session_scope() as db:
+                    for filing in filings[:5]:
+                        doc = filing.get("primary_document") or ""
+                        src_url = (
+                            f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{filing['accession_number'].replace('-', '')}/{doc}"
+                            if doc
+                            else f"{SEC_SUBMISSIONS_URL}/CIK{cik}.json"
+                        )
                         db.add(SourceRecord(
-                            company_id=company.id,
+                            company_id=cid,
                             source_type="enrichment",
                             provider="sec",
-                            source_url=f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{filing.accession_number.replace('-', '')}/{filing.primary_document}" if filing.primary_document else None,
+                            source_url=src_url,
                             retrieved_at=datetime.now(timezone.utc),
-                            published_at=_parse_filing_date(filing.filing_date),
+                            published_at=_parse_filing_date(filing.get("filing_date")),
                             status="success_with_results",
-                            raw_payload_json=__import__("json").dumps({
-                                "accession_number": filing.accession_number,
-                                "filing_date": filing.filing_date,
-                                "report_date": filing.report_date,
-                                "form": filing.form,
-                                "primary_document": filing.primary_document,
-                                "primary_doc_description": filing.primary_doc_description,
-                                "cik": cik,
-                            }),
+                            raw_payload_json=json.dumps({**filing, "cik": cik}),
                         ))
-                else:
+            else:
+                with session_scope() as db:
                     db.add(SourceRecord(
-                        company_id=company.id,
+                        company_id=cid,
                         source_type="enrichment",
                         provider="sec",
                         source_url=f"{SEC_SUBMISSIONS_URL}/CIK{cik}.json",
                         retrieved_at=datetime.now(timezone.utc),
                         status="success_empty",
-                        error_message="No recent filings found",
+                        error_message="No recent SEC filings found",
                     ))
 
         return self._make_result(
             status=ConnectorStatus.SUCCESS_WITH_RESULTS if enriched_count > 0 else ConnectorStatus.SUCCESS_EMPTY,
-            candidates=[],
-            request_meta={"company_ids": company_ids},
+            request_meta={"company_ids": company_ids, "enriched": enriched_count},
         )
-
-    async def _get_filings(self, cik: str) -> list:
-        """Fetch recent filings for a CIK."""
-        normalized_cik = self._normalize_cik(cik)
-        url = f"{SEC_SUBMISSIONS_URL}/CIK{normalized_cik}.json"
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                client = await self._get_client()
-                response = await client.get(url)
-                if response.status_code == 404:
-                    return []
-                if response.status_code == 429:
-                    await asyncio.sleep(2**attempt)
-                    continue
-                if response.status_code >= 500:
-                    await asyncio.sleep(2**attempt)
-                    continue
-                response.raise_for_status()
-                data = response.json()
-
-                # Parse recent filings
-                filings_data = data.get("filings", {}).get("recent", {})
-                filings = []
-                for i in range(len(filings_data.get("accessionNumber", []))):
-                    filings.append({
-                        "accession_number": filings_data["accessionNumber"][i],
-                        "filing_date": filings_data["filingDate"][i],
-                        "report_date": filings_data.get("reportDate", [None]*len(filings_data["accessionNumber"]))[i],
-                        "form": filings_data["form"][i],
-                        "primary_document": filings_data["primaryDocument"][i] if filings_data.get("primaryDocument") else None,
-                        "primary_doc_description": filings_data["primaryDocDescription"][i] if filings_data.get("primaryDocDescription") else None,
-                    })
-                return filings
-
-            except httpx.TimeoutException:
-                if attempt < self.max_retries:
-                    await asyncio.sleep(2**attempt)
-                continue
-            except httpx.RequestError:
-                if attempt < self.max_retries:
-                    await asyncio.sleep(2**attempt)
-                continue
-            except Exception:
-                break
-
-        return []
-
-    async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.timeout),
-                headers={
-                    "Accept": "application/json",
-                    "User-Agent": "B2BLeadEngine/1.0 (contact@example.com) - SEC EDGAR research",
-                },
-            )
-        return self._client
-
-    async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
-
-    async def enrich(self, company_ids: list[int], query: EnrichmentQuery) -> ConnectorResult:
-        """Enrich companies by looking up SEC filings."""
-        from ..models import Company, SourceRecord
-        from ..db import session_scope
-
-        request_meta = {"company_ids": company_ids}
-
-        if not company_ids:
-            return self._make_result(
-                status=ConnectorStatus.SUCCESS_EMPTY,
-                candidates=[],
-                request_meta=request_meta,
-            )
-
-        enriched_count = 0
-
-        with session_scope() as db:
-            companies = db.query(Company).filter(Company.id.in_(company_ids)).all()
-
-            for company in companies:
-                cik = await self._get_company_cik(company.canonical_name, company.website_domain)
-
-                if not cik:
-                    db.add(SourceRecord(
-                        company_id=company.id,
-                        source_type="enrichment",
-                        provider="sec",
-                        source_url=None,
-                        retrieved_at=datetime.now(timezone.utc),
-                        status="unsupported",
-                        error_message="Company not found in SEC EDGAR (likely not a public filer)",
-                    ))
-                    continue
-
-                filings = await self._get_filings(cik)
-
-                if filings:
-                    enriched_count += 1
-                    for filing in filings[:10]:
-                        db.add(SourceRecord(
-                            company_id=company.id,
-                            source_type="enrichment",
-                            provider="sec",
-                            source_url=f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{filing['accession_number'].replace('-', '')}/{filing.get('primary_document', '')}" if filing.get('primary_document') else None,
-                            retrieved_at=datetime.now(timezone.utc),
-                            published_at=_parse_filing_date(filing.get('filing_date')),
-                            status="success_with_results",
-                            raw_payload_json=__import__("json").dumps({
-                                "accession_number": filing["accession_number"],
-                                "filing_date": filing["filing_date"],
-                                "report_date": filing.get("report_date"),
-                                "form": filing["form"],
-                                "primary_document": filing.get("primary_document"),
-                                "primary_doc_description": filing.get("primary_doc_description"),
-                                "cik": cik,
-                            }),
-                        ))
-                else:
-                    db.add(SourceRecord(
-                        company_id=company.id,
-                        source_type="enrichment",
-                        provider="sec",
-                        source_url=f"https://data.sec.gov/submissions/CIK{cik}.json",
-                        retrieved_at=datetime.now(timezone.utc),
-                        status="success_empty",
-                        error_message="No recent filings found",
-                    ))
-
-        return self._make_result(
-            status=ConnectorStatus.SUCCESS_WITH_RESULTS if enriched_count > 0 else ConnectorStatus.SUCCESS_EMPTY,
-            candidates=[],
-            request_meta={"company_ids": company_ids},
-        )
-
-    async def _get_company_cik(self, company_name: str, domain: Optional[str]) -> Optional[str]:
-        """Look up CIK for a company name using SEC's company tickers endpoint."""
-        try:
-            client = await self._get_client()
-            response = await client.get(
-                "https://www.sec.gov/files/company_tickers.json",
-                headers={"User-Agent": "B2BLeadEngine/1.0 (contact@example.com) - SEC EDGAR research"},
-            )
-            if response.status_code == 200:
-                data = response.json()
-                name_lower = company_name.lower()
-                for entry in data.values():
-                    if isinstance(entry, dict):
-                        title = entry.get("title", "").lower()
-                        ticker = entry.get("ticker", "").lower()
-                        cik = str(entry.get("cik_str", "")).zfill(10)
-                        if (company_name.lower() in title or
-                            title in company_name.lower() or
-                            (entry.get("ticker") and entry["ticker"].lower() == company_name.lower())):
-                            return cik
-        except Exception:
-            pass
-        return None
-
-    async def _get_filings(self, cik: str) -> list:
-        """Fetch recent filings for a CIK."""
-        normalized_cik = cik.zfill(10)
-        url = f"https://data.sec.gov/submissions/CIK{normalized_cik}.json"
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout)) as client:
-                    response = await client.get(url, headers={"User-Agent": "B2BLeadEngine/1.0 (contact@example.com)"})
-                    if response.status_code == 404:
-                        return []
-                    if response.status_code == 429:
-                        await asyncio.sleep(2**attempt)
-                        continue
-                    if response.status_code >= 500:
-                        await asyncio.sleep(2**attempt)
-                        continue
-                    response.raise_for_status()
-                    data = response.json()
-
-                    filings_data = data.get("filings", {}).get("recent", {})
-                    filings = []
-                    for i in range(len(filings_data.get("accessionNumber", []))):
-                        filings.append({
-                            "accession_number": filings_data["accessionNumber"][i],
-                            "filing_date": filings_data["filingDate"][i],
-                            "report_date": filings_data.get("reportDate", [None]*len(filings_data["accessionNumber"]))[i],
-                            "form": filings_data["form"][i],
-                            "primary_document": filings_data["primaryDocument"][i] if filings_data.get("primaryDocument") else None,
-                            "primary_doc_description": filings_data["primaryDocDescription"][i] if filings_data.get("primaryDocDescription") else None,
-                        })
-                    return filings
-
-            except Exception:
-                if attempt < self.max_retries:
-                    await asyncio.sleep(2**attempt)
-                continue
-
-        return []
 
     async def discover(self, query: DiscoveryQuery) -> ConnectorResult:
-        """SEC EDGAR doesn't do broad discovery."""
         return self._make_result(
             status=ConnectorStatus.UNSUPPORTED,
-            candidates=[],
             error_code="unsupported_operation",
             error_message="SEC EDGAR connector does not support broad discovery",
         )
 
-    async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
 
-
-# Singleton
 _sec_connector: Optional[SECEdgarConnector] = None
 
 
 def get_sec_connector() -> SECEdgarConnector:
-    """Get or create the SEC EDGAR connector singleton."""
     global _sec_connector
     if _sec_connector is None:
         _sec_connector = SECEdgarConnector()

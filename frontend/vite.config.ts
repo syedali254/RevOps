@@ -1,7 +1,6 @@
-/// <reference types="vitest/config" />
-import react from '@vitejs/plugin-react'
-import tailwindcss from '@tailwindcss/vite'
-import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'vitest/config';
 
 // Local development only. The frontend never talks to a database or a provider
 // directly: it only calls the FastAPI server defined by VITE_API_BASE.
@@ -17,8 +16,8 @@ export default defineConfig({
     port: 4173,
   },
   test: {
-    environment: 'node',
+    environment: 'jsdom',
     include: ['src/**/*.test.{ts,tsx}'],
     passWithNoTests: false,
   },
-})
+});

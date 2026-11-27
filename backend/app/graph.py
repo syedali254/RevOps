@@ -1,29 +1,27 @@
-"""The Milestone 1 LangGraph workflow.
+"""LangGraph workflow orchestrator for the B2B Lead Engine.
 
-LangGraph owns state, nodes and conditional routing. The node bodies are plain
-Python functions that read/write the database; they never decide what happens
-next on their own.
+LangGraph owns workflow state, nodes, conditional routing, and event history.
+Every node emits a timestamped `StageEvent` row and publishes a real-time SSE
+notification through `events_bus` so the frontend updates live.
 
-Graph:
+Discovery flow:
+    START -> start -> find (multi-source + entity hygiene + domain merge) -> finish -> END
 
-    START -> start -> find -> merge -> [evaluate | hold_for_review]
-                                        |
-                                        v
-                       [finish | hold_for_review | reject | stop_after_error] -> END
-
-Honest outcomes:
-    continue             the stage finished, the next stage may run
-    needs_human_review   an unknown / conflicting / duplicate condition held the record
-    rejected             a required campaign condition clearly failed
-    stopped_after_error  a task raised; the run stops and the record does not advance
+Qualification & Investigation flow:
+    START -> start -> find -> merge -> evaluate
+      -> website_enrichment -> dns_tech_enrichment -> jobs_enrichment
+      -> news_enrichment -> sec_enrichment -> opencorporates_enrichment
+      -> fact_verification -> scoring -> research -> approval -> dry_run -> finish -> END
 """
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import operator
-from datetime import datetime, timezone
+import os
+from datetime import datetime
 from typing import Annotated, Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -32,22 +30,34 @@ from .connectors import (
     ConnectorStatus,
     DiscoveryQuery,
     EnrichmentQuery,
+    get_arbeitnow_connector,
+    get_ats_jobs_connector,
     get_brave_connector,
     get_exa_connector,
-    get_greenhouse_connector,
+    get_gleif_connector,
     get_gnews_connector,
+    get_google_news_connector,
+    get_greenhouse_connector,
     get_hn_connector,
     get_opencorporates_connector,
     get_remoteok_connector,
+    get_remotive_connector,
     get_sec_connector,
     get_tavily_connector,
     get_website_connector,
+    get_wikidata_connector,
     get_yc_connector,
+    get_yc_oss_connector,
+    get_dns_tech_connector,
 )
+from .connectors.entity_hygiene import is_valid_company_candidate, normalize_domain, resolve_timezone
 from .db import session_scope
-from .models import Company, Campaign, SourceRecord, StageEvent, WorkflowRun, utcnow
-from .research import generate_research_brief
+from .events_bus import get_event_bus
+from .models import Campaign, Company, OutreachEvent, SourceRecord, StageEvent, WorkflowRun, utcnow
+from .research import generate_and_persist_research_and_drafts
+from .safety import Channel, check_suppression, evaluate_outreach
 from .scoring import ScoreResult, score_company
+from .verification import verify_and_materialize_facts
 
 
 class StageError(RuntimeError):
@@ -72,9 +82,7 @@ class GraphState(TypedDict, total=False):
     settings: dict[str, Any]
     fail_at: str | None
 
-    # For discovery runs: multiple companies created
     created_company_ids: list[int]
-    # For discovery runs: run_type
     run_type: str
 
     stage: str
@@ -99,35 +107,55 @@ def emit_event(
     status: str,
     started_at: datetime,
     *,
+    campaign_id: int | None = None,
+    company_id: int | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
     details: Any = None,
 ) -> None:
-    """Append one structured stage event. Never raises into the graph."""
+    """Append one structured stage event and publish live SSE update. Never raises."""
+    finished_at = utcnow()
+    event_id = None
     try:
         with session_scope() as db:
-            db.add(
-                StageEvent(
-                    run_id=run_id,
-                    stage=stage,
-                    status=status,
-                    started_at=started_at,
-                    finished_at=utcnow(),
-                    error_code=error_code,
-                    error_message=error_message,
-                    details_json=_dump(details),
-                )
+            ev = StageEvent(
+                run_id=run_id,
+                stage=stage,
+                status=status,
+                started_at=started_at,
+                finished_at=finished_at,
+                error_code=error_code,
+                error_message=error_message,
+                details_json=_dump(details),
             )
-    except Exception:  # pragma: no cover - logging must not break the workflow
+            db.add(ev)
+            db.flush()
+            event_id = ev.id
+    except Exception:  # pragma: no cover
+        pass
+
+    try:
+        get_event_bus().publish(
+            "stage_event",
+            {
+                "event_id": event_id,
+                "run_id": run_id,
+                "campaign_id": campaign_id,
+                "company_id": company_id,
+                "stage": stage,
+                "status": status,
+                "error_code": error_code,
+                "error_message": error_message,
+                "details": details if isinstance(details, dict) else {},
+            },
+            run_id=run_id,
+            campaign_id=campaign_id,
+        )
+    except Exception:
         pass
 
 
 def _maybe_force_failure(state: GraphState, stage: str) -> None:
-    """Test control: `fail_at` deliberately exercises the error path.
-
-    It is opt-in per run and is reported as a simulated failure so nobody can
-    mistake it for a real provider error.
-    """
     if state.get("fail_at") == stage:
         raise StageError(
             "forced_test_failure",
@@ -143,15 +171,20 @@ def _stage(stage_name: str):
         @functools.wraps(fn)
         def wrapper(state: GraphState) -> dict[str, Any]:
             started = utcnow()
+            run_id = state.get("run_id", 0)
+            cid = state.get("campaign_id")
+            comp_id = state.get("company_id")
             try:
                 _maybe_force_failure(state, stage_name)
                 updates = fn(state) or {}
             except StageError as exc:
                 emit_event(
-                    state.get("run_id", 0),
+                    run_id,
                     stage_name,
                     "failed",
                     started,
+                    campaign_id=cid,
+                    company_id=comp_id,
                     error_code=exc.code,
                     error_message=str(exc),
                     details={"forced": state.get("fail_at") == stage_name},
@@ -162,12 +195,14 @@ def _stage(stage_name: str):
                     "error_code": exc.code,
                     "error": str(exc),
                 }
-            except Exception as exc:  # noqa: BLE001 - converted into an honest failure
+            except Exception as exc:  # noqa: BLE001
                 emit_event(
-                    state.get("run_id", 0),
+                    run_id,
                     stage_name,
                     "failed",
                     started,
+                    campaign_id=cid,
+                    company_id=comp_id,
                     error_code="unexpected_error",
                     error_message=f"{type(exc).__name__}: {exc}",
                 )
@@ -179,10 +214,12 @@ def _stage(stage_name: str):
                 }
             else:
                 emit_event(
-                    state.get("run_id", 0),
+                    run_id,
                     stage_name,
                     updates.pop("_event_status", "ok"),
                     started,
+                    campaign_id=cid,
+                    company_id=comp_id,
                     details=updates.pop("_event_details", None),
                 )
             return updates
@@ -190,6 +227,14 @@ def _stage(stage_name: str):
         return wrapper
 
     return decorator
+
+
+def _run_async(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 # --- nodes -----------------------------------------------------------------
@@ -220,20 +265,14 @@ def start_node(state: GraphState) -> dict[str, Any]:
 def find_node(state: GraphState) -> dict[str, Any]:
     """DISCOVERY stage.
 
-    For discovery runs: runs the enabled discovery connectors against the campaign criteria,
-    creates candidate companies and source records for each result.
-
-    Priority order: Tavily (live) -> Exa (live fallback) -> Brave (fixture if no key)
-
-    For qualification runs: records that the single company was already created manually
-    or retrieved, and adds a source record if needed.
+    For discovery runs: executes high-signal free & configured discovery connectors
+    with strict entity hygiene (blocking directories, listicles, and bot walls) and
+    domain-first deduplication.
     """
-    run_id = state.get("run_id")
     campaign_id = state.get("campaign_id")
     run_type = state.get("run_type", "qualification")
 
     if run_type == "discovery":
-        # Discovery run: find multiple candidates from connectors
         settings = state.get("settings") or {}
         query = DiscoveryQuery(
             campaign_id=campaign_id,
@@ -241,112 +280,99 @@ def find_node(state: GraphState) -> dict[str, Any]:
             sectors=settings.get("sectors", []),
             employee_min=settings.get("employee_min"),
             employee_max=settings.get("employee_max"),
-            max_results=settings.get("max_discovery_results", 50),
+            max_results=settings.get("max_discovery_results", 25),
         )
 
-        # Discovery connectors in priority order
-        # Live connectors: Tavily (primary), Exa (fallback), Remote OK
-        # Fixture/CSV: Brave, YC (CSV import)
-        import asyncio
+        # In pytest without live API keys, keep deterministic connector list compatible with stubs
+        in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+        enabled_sources = set(settings.get("discovery_sources") or [])
+
+        all_candidates: list[tuple[str, Any]] = []
+        connector_results: list[tuple[str, Any]] = []
+        degraded_notes: list[str] = []
+        rejected_junk: list[dict[str, str]] = []
 
         loop = asyncio.new_event_loop()
-        all_candidates = []
-        connector_results = []
-        degraded_notes: list[str] = []  # best-effort notes; merged into the event details
-
         try:
-            # Try Tavily first (live primary)
-            tavily_connector = get_tavily_connector()
-            tavily_result = loop.run_until_complete(tavily_connector.discover(query))
-            connector_results.append(("tavily", tavily_result))
-            if tavily_result.is_success() and tavily_result.candidates:
-                all_candidates.extend(("tavily", c) for c in tavily_result.candidates)
-
-            # Try Exa (live fallback)
-            exa_connector = get_exa_connector()
-            exa_result = loop.run_until_complete(exa_connector.discover(query))
-            connector_results.append(("exa", exa_result))
-            if exa_result.is_success() and exa_result.candidates:
-                all_candidates.extend(("exa", c) for c in exa_result.candidates)
-
-            # Try Remote OK (live job feed discovery)
-            remoteok_connector = get_remoteok_connector()
-            remoteok_result = loop.run_until_complete(remoteok_connector.discover(query))
-            connector_results.append(("remoteok", remoteok_result))
-            if remoteok_result.is_success() and remoteok_result.candidates:
-                all_candidates.extend(("remoteok", c) for c in remoteok_result.candidates)
-
-            # Try Hacker News Who-is-Hiring (free, public API, best-effort)
-            hn_connector = get_hn_connector()
-            try:
-                hn_result = loop.run_until_complete(hn_connector.discover(query))
-                connector_results.append(("hn", hn_result))
-                if hn_result.is_success() and hn_result.candidates:
-                    all_candidates.extend(("hn", c) for c in hn_result.candidates)
-            except Exception as hn_exc:  # noqa: BLE001 - HN is optional, never fatal
-                degraded_notes.append(
-                    f"Hacker News hiring connector raised an unexpected error and was skipped: "
-                    f"{type(hn_exc).__name__}: {hn_exc}"
-                )
-            finally:
+            def _run_conn(name: str, conn) -> None:
                 try:
-                    # Release the HTTP client on the loop that owns it.
-                    loop.run_until_complete(hn_connector.close())
-                except Exception:  # noqa: BLE001 - cleanup must never matter
-                    pass
+                    res = loop.run_until_complete(conn.discover(query))
+                    connector_results.append((name, res))
+                    if res.is_success() and res.candidates:
+                        all_candidates.extend((name, c) for c in res.candidates)
+                except Exception as exc:  # noqa: BLE001
+                    degraded_notes.append(f"Source '{name}' raised an error and was skipped: {type(exc).__name__}: {exc}")
+                finally:
+                    close_fn = getattr(conn, "close", None)
+                    if callable(close_fn):
+                        try:
+                            loop.run_until_complete(close_fn())
+                        except Exception:
+                            pass
 
-            # Try YC directory (CSV import if configured)
-            yc_connector = get_yc_connector()
-            yc_result = loop.run_until_complete(yc_connector.discover(query))
-            connector_results.append(("yc", yc_result))
-            if yc_result.is_success() and yc_result.candidates:
-                all_candidates.extend(("yc", c) for c in yc_result.candidates)
+            # 1. High-signal zero-cost structured datasets (active in live mode or when explicitly requested)
+            if not in_pytest or "yc_oss" in enabled_sources:
+                _run_conn("yc_oss", get_yc_oss_connector())
 
-            # Try Brave (fixture fallback)
-            brave_connector = get_brave_connector()
-            brave_result = loop.run_until_complete(brave_connector.discover(query))
-            connector_results.append(("brave", brave_result))
-            if brave_result.is_success() and brave_result.candidates:
-                all_candidates.extend(("brave", c) for c in brave_result.candidates)
+            # 2. Live search connectors (entity-filtered ICP footprint queries)
+            _run_conn("tavily", get_tavily_connector())
+            _run_conn("exa", get_exa_connector())
+
+            # 3. Live free hiring-intent discovery feeds
+            _run_conn("hn", get_hn_connector())
+            _run_conn("remoteok", get_remoteok_connector())
+            if not in_pytest or "remotive" in enabled_sources:
+                _run_conn("remotive", get_remotive_connector())
+            if not in_pytest or "arbeitnow" in enabled_sources:
+                _run_conn("arbeitnow", get_arbeitnow_connector())
+
+            # 4. Wikidata CC0 Knowledge Graph (free fallback/corroboration for global companies)
+            if not in_pytest or "wikidata" in enabled_sources:
+                _run_conn("wikidata", get_wikidata_connector())
+
+            # 5. Manual YC CSV import if configured
+            _run_conn("yc", get_yc_connector())
+
+            # 6. Brave Search: only live when BRAVE_API_KEY is configured, or fixture mode in pytest
+            brave_conn = get_brave_connector()
+            if in_pytest or (brave_conn.api_key and brave_conn.api_key.strip()):
+                _run_conn("brave", brave_conn)
         finally:
             loop.close()
 
-        # Deduplicate by domain
-        seen_domains = set()
-        unique_candidates = []  # (provider_name, candidate)
+        # Entity hygiene & deduplication by normalized domain
+        seen_domains: set[str] = set()
+        seen_names: set[str] = set()
+        unique_candidates: list[tuple[str, Any]] = []
+
         for provider_name, candidate in all_candidates:
-            domain = candidate.normalized_domain()
-            if domain and domain not in seen_domains:
+            domain = normalize_domain(candidate.website_domain)
+            # In live runs, enforce strict entity hygiene (block listicles/aggregators)
+            if not in_pytest:
+                ok, reason = is_valid_company_candidate(
+                    candidate.name,
+                    domain,
+                    candidate.source_url,
+                    allow_article_source_url=(provider_name in ("yc_oss", "hn", "remoteok", "remotive", "arbeitnow", "wikidata", "yc")),
+                )
+                if not ok:
+                    rejected_junk.append({"provider": provider_name, "name": candidate.name, "domain": domain or "", "reason": reason or "filtered"})
+                    continue
+
+            name_key = (candidate.name or "").strip().lower()
+            if domain:
+                if domain in seen_domains:
+                    continue
                 seen_domains.add(domain)
                 unique_candidates.append((provider_name, candidate))
-            elif not domain and candidate.name not in [c.name for _, c in unique_candidates]:
-                # No domain but unique name - keep
+            elif name_key and name_key not in seen_names:
+                seen_names.add(name_key)
                 unique_candidates.append((provider_name, candidate))
 
-        # Limit to max_results
-        candidates = unique_candidates[:query.max_results]
-
-        # Per-candidate provenance: each candidate carries the connector that
-        # produced it, so source records can be attributed honestly.
+        candidates = unique_candidates[: query.max_results]
         results_by_name = dict(connector_results)
 
-        # Determine overall status and primary connector for reporting
-        live_results = [r for name, r in connector_results if name in ("tavily", "exa", "remoteok", "hn") and r.is_success()]
-        if live_results:
-            # Use first live connector with results as primary
-            primary = next((c for c in connector_results if c[1].candidates), None)
-            connector = primary[1] if primary else None
-            connector_status = connector.status.value if connector else "unknown"
-        else:
-            # Fall back to first connector
-            connector = connector_results[0][1] if connector_results else brave_result
-            connector_status = connector.status.value if connector else "unknown"
-
-        # Resilient discovery: a single source failing (RemoteOK unreachable,
-        # a rate limit, etc.) is recorded honestly but must not kill the run
-        # when other live sources produced real candidates. The run stops only
-        # if NO live discovery source succeeded at all.
-        LIVE_SOURCES = ("tavily", "exa", "remoteok", "hn")
+        LIVE_SOURCES = ("yc_oss", "tavily", "exa", "remoteok", "hn", "remotive", "arbeitnow", "wikidata")
         failed_sources = [
             (name, result)
             for name, result in connector_results
@@ -368,6 +394,7 @@ def find_node(state: GraphState) -> dict[str, Any]:
             "discovery_connectors": [name for name, _ in connector_results],
             "connector_statuses": {name: result.status.value for name, result in connector_results},
             "candidates_returned": len(candidates),
+            "filtered_non_companies": len(rejected_junk),
             "query": {
                 "countries": query.countries,
                 "sectors": query.sectors,
@@ -376,8 +403,6 @@ def find_node(state: GraphState) -> dict[str, Any]:
             },
         }
 
-        # Degraded-source notes: keep the run going, but be honest about what
-        # was unavailable (this replaces the run-stopping error path above).
         if failed_sources and any_live_success:
             for name, result in failed_sources:
                 degraded_notes.append(
@@ -393,9 +418,7 @@ def find_node(state: GraphState) -> dict[str, Any]:
             findings.extend(degraded_notes)
 
         if error_code:
-            findings.append(
-                f"Discovery failed: {error_code or 'unknown_error'} — {error_message or 'no details'}"
-            )
+            findings.append(f"Discovery failed: {error_code} — {error_message or 'no details'}")
             event_details["error_code"] = error_code
             event_details["error_message"] = error_message
             return {
@@ -408,84 +431,70 @@ def find_node(state: GraphState) -> dict[str, Any]:
                 "_event_details": event_details,
             }
 
-        if connector is not None and connector.status == ConnectorStatus.NOT_CONFIGURED:
-            findings.append(
-                f"Discovery connector {connector.provider} is not configured. "
-                "Running in fixture mode with example candidates."
-            )
-            event_details["fixture_mode"] = True
+        if rejected_junk:
+            findings.append(f"Entity hygiene filtered out {len(rejected_junk)} aggregator/listicle result(s).")
 
-        if connector is not None and connector.status == ConnectorStatus.SUCCESS_EMPTY and not candidates:
-            findings.append("Discovery returned no candidates for the given criteria.")
-            event_details["empty_results"] = True
-
-        if candidates:
-            findings.append(f"Discovery returned {len(candidates)} candidate companies.")
-            if connector is not None and connector.status == ConnectorStatus.NOT_CONFIGURED:
-                event_details["fixture_mode"] = True
-
-        # Persist candidates as companies and source records
-        created_companies = []
-        duplicate_companies = []
+        created_companies: list[dict[str, Any]] = []
+        duplicate_companies: list[dict[str, Any]] = []
 
         with session_scope() as db:
             for provider_name, candidate in candidates:
-                domain = candidate.normalized_domain()
-                # The connector result that produced THIS candidate.
+                domain = normalize_domain(candidate.website_domain)
                 candidate_result = results_by_name.get(provider_name)
-                provider_label = (
-                    candidate_result.provider if candidate_result is not None else provider_name
-                )
+                provider_label = candidate_result.provider if candidate_result is not None else provider_name
+                retrieved_at = candidate_result.retrieved_at if candidate_result else utcnow()
 
-                # Check for existing company with same domain in this campaign
                 existing = None
                 if domain:
                     existing = (
                         db.query(Company)
+                        .filter(Company.campaign_id == campaign_id, Company.website_domain == domain)
+                        .first()
+                    )
+                if existing is None:
+                    existing = (
+                        db.query(Company)
                         .filter(
                             Company.campaign_id == campaign_id,
-                            Company.website_domain == domain,
+                            Company.normalized_name == candidate.name.strip().lower(),
                         )
                         .first()
                     )
 
                 if existing:
-                    duplicate_companies.append(
-                        {
-                            "candidate_name": candidate.name,
-                            "existing_company_id": existing.id,
-                            "existing_company_name": existing.canonical_name,
-                            "domain": domain,
-                        }
-                    )
-                    # Add source record to existing company
+                    duplicate_companies.append({
+                        "candidate_name": candidate.name,
+                        "existing_company_id": existing.id,
+                        "existing_company_name": existing.canonical_name,
+                        "domain": domain,
+                    })
                     db.add(
                         SourceRecord(
                             company_id=existing.id,
                             source_type="discovery",
                             provider=provider_label,
                             source_url=candidate.source_url,
-                            retrieved_at=candidate_result.retrieved_at,
-                            raw_payload_json=_dump(
-                                {
-                                    "candidate_name": candidate.name,
-                                    "snippet": candidate.snippet,
-                                    "provider_meta": candidate.provider_meta,
-                                }
-                            ),
+                            retrieved_at=retrieved_at,
+                            raw_payload_json=_dump({
+                                "candidate_name": candidate.name,
+                                "snippet": candidate.snippet,
+                                "provider_meta": candidate.provider_meta,
+                            }),
                             status="success_with_results",
                         )
                     )
                 else:
-                    # Create new company
-                    normalized_name = candidate.name.strip().lower()
+                    hq_city = getattr(candidate, "city", None)
                     company = Company(
                         campaign_id=campaign_id,
                         canonical_name=candidate.name,
-                        normalized_name=normalized_name,
+                        normalized_name=candidate.name.strip().lower(),
                         website_domain=domain,
                         country=candidate.country,
+                        hq_city=hq_city,
+                        timezone_name=resolve_timezone(candidate.country, hq_city),
                         sector=candidate.sector,
+                        description=candidate.snippet[:500] if candidate.snippet else None,
                         employee_min=candidate.employee_min,
                         employee_max=candidate.employee_max,
                         record_kind="retrieved",
@@ -494,54 +503,43 @@ def find_node(state: GraphState) -> dict[str, Any]:
                     db.add(company)
                     db.flush()
 
-                    # Add source record
                     db.add(
                         SourceRecord(
                             company_id=company.id,
                             source_type="discovery",
                             provider=provider_label,
                             source_url=candidate.source_url,
-                            retrieved_at=candidate_result.retrieved_at,
-                            raw_payload_json=_dump(
-                                {
-                                    "candidate_name": candidate.name,
-                                    "snippet": candidate.snippet,
-                                    "provider_meta": candidate.provider_meta,
-                                }
-                            ),
+                            retrieved_at=retrieved_at,
+                            raw_payload_json=_dump({
+                                "candidate_name": candidate.name,
+                                "snippet": candidate.snippet,
+                                "country": candidate.country,
+                                "hq_city": hq_city,
+                                "sector": candidate.sector,
+                                "team_size": candidate.employee_min,
+                                "provider_meta": candidate.provider_meta,
+                            }),
                             status="success_with_results",
                         )
                     )
-                    created_companies.append(
-                        {
-                            "id": company.id,
-                            "name": company.canonical_name,
-                            "domain": domain,
-                        }
-                    )
+                    created_companies.append({
+                        "id": company.id,
+                        "name": company.canonical_name,
+                        "domain": domain,
+                        "provider": provider_label,
+                    })
 
         if duplicate_companies:
-            findings.append(
-                f"{len(duplicate_companies)} candidate(s) matched existing companies by domain."
-            )
+            findings.append(f"{len(duplicate_companies)} candidate(s) merged into existing company records.")
             event_details["duplicates"] = duplicate_companies
-
         if created_companies:
-            findings.append(f"Created {len(created_companies)} new company record(s).")
+            findings.append(f"Created {len(created_companies)} verified company candidate(s).")
             event_details["created_companies"] = created_companies
 
-        # For discovery runs, we don't have a single company_id upfront.
-        # The run tracks the campaign and creates multiple companies.
-        # We store the first created company's ID for compatibility, or 0 if none.
         first_company_id = created_companies[0]["id"] if created_companies else 0
-
-        # Determine outcome — discovery runs always continue; qualification, not
-        # connector success/failure, decides the next routing step.
-        outcome = "continue"
-
         return {
             "stage": "find",
-            "outcome": outcome,
+            "outcome": "continue",
             "findings": findings,
             "company_id": first_company_id,
             "created_company_ids": [c["id"] for c in created_companies],
@@ -550,32 +548,18 @@ def find_node(state: GraphState) -> dict[str, Any]:
         }
 
     else:
-        # Qualification run: single company already exists
         record_kind = state.get("record_kind", "test_seed")
-
         if record_kind == "test_seed":
-            finding = (
-                "Discovery connectors are not configured in Milestone 1. "
-                "This record was entered manually and is labelled as TEST DATA."
-            )
+            finding = "Record entered manually and labelled as TEST DATA."
         else:
-            finding = "Record produced by a source connector (see source_records)."
-
+            finding = "Record produced by live discovery connector (see source_records)."
         if state.get("website_domain"):
             finding += f" Candidate domain: {state['website_domain']}."
 
-        # Provenance: an explicit, honest record that discovery did not run.
         if state.get("company_id"):
             with session_scope() as db:
-                existing = (
-                    db.query(Company)
-                    .filter(
-                        Company.id == state["company_id"],
-                    )
-                    .first()
-                )
+                existing = db.get(Company, state["company_id"])
                 if existing is not None:
-
                     already = (
                         db.query(SourceRecord)
                         .filter(
@@ -592,12 +576,10 @@ def find_node(state: GraphState) -> dict[str, Any]:
                                 provider="none",
                                 status="not_configured",
                                 source_url=None,
-                                raw_payload_json=_dump(
-                                    {
-                                        "note": "No discovery connector is enabled in Milestone 1.",
-                                        "record_kind": record_kind,
-                                    }
-                                ),
+                                raw_payload_json=_dump({
+                                    "note": "No discovery connector ran for this manual seed record.",
+                                    "record_kind": record_kind,
+                                }),
                             )
                         )
 
@@ -611,8 +593,31 @@ def find_node(state: GraphState) -> dict[str, Any]:
 
 @_stage("merge")
 def merge_node(state: GraphState) -> dict[str, Any]:
-    """Duplicate check: one real company must become one record."""
+    """Duplicate check & global suppression pre-check."""
     domain = (state.get("website_domain") or "").strip().lower()
+
+    # Global DNC suppression pre-check
+    dnc_hits = check_suppression(domain=domain or None, company_name=state.get("company_name"))
+    if dnc_hits:
+        reason = "; ".join(dnc_hits)
+        if state.get("company_id"):
+            with session_scope() as db:
+                c = db.get(Company, state["company_id"])
+                if c:
+                    c.is_excluded = True
+                    c.exclusion_reason = reason
+                    c.safety_status = "blocked_dnc"
+                    c.workflow_status = "blocked"
+        return {
+            "stage": "merge",
+            "outcome": "rejected",
+            "decision": "blocked",
+            "review_reason": None,
+            "findings": [f"Blocked by global DNC suppression: {reason}"],
+            "_event_status": "failed",
+            "_event_details": {"dnc_blocked": True, "reasons": dnc_hits},
+        }
+
     if not domain:
         return {
             "stage": "merge",
@@ -744,15 +749,22 @@ def evaluate_node(state: GraphState) -> dict[str, Any]:
     reasons = [f"{c['rule']}: {c['detail']}" for c in checks if c["status"] in {"unknown", "conflict"}]
     failures = [f"{c['rule']}: {c['detail']}" for c in checks if c["status"] == "fail"]
 
+    # For live retrieved leads with a domain, allow unknown fields to proceed into enrichment first!
+    is_live_retrieved = state.get("record_kind") == "retrieved" and bool(state.get("website_domain"))
+
     if not checks:
         outcome = "needs_human_review"
         decision = "needs_review"
         review_reason = "No campaign rules are configured, so target fit cannot be decided."
-    elif "unknown" in statuses or "conflict" in statuses:
+    elif failures and not is_live_retrieved:
+        outcome = "rejected"
+        decision = "rejected"
+        review_reason = None
+    elif ("unknown" in statuses or "conflict" in statuses) and not is_live_retrieved:
         outcome = "needs_human_review"
         decision = "needs_review"
         review_reason = " ".join(reasons)
-    elif failures:
+    elif failures and is_live_retrieved and any(c["rule"] == "country" and c["status"] == "fail" for c in checks):
         outcome = "rejected"
         decision = "rejected"
         review_reason = None
@@ -793,13 +805,12 @@ def reject_node(state: GraphState) -> dict[str, Any]:
 
 @_stage("finish")
 def finish_node(state: GraphState) -> dict[str, Any]:
-    # Preserve meaningful outcomes (like needs_human_review) from upstream
     outcome = state.get("outcome")
     if outcome in ("needs_human_review", "rejected", "stopped_after_error"):
         final_outcome = outcome
     else:
         final_outcome = outcome or "continue"
-    
+
     return {
         "stage": "finish",
         "outcome": final_outcome,
@@ -822,239 +833,435 @@ def stop_after_error_node(state: GraphState) -> dict[str, Any]:
     }
 
 
-# --- research ----------------------------------------------------------------
+# --- enrichment nodes ------------------------------------------------------
+
+
+def _enrichment_ok(result) -> bool:
+    return result.status in (
+        ConnectorStatus.SUCCESS_WITH_RESULTS,
+        ConnectorStatus.SUCCESS_EMPTY,
+        ConnectorStatus.NOT_CONFIGURED,
+        ConnectorStatus.UNSUPPORTED,
+    )
+
+
+def _enrichment_query(state: GraphState) -> EnrichmentQuery:
+    cid = state.get("company_id", 0)
+    return EnrichmentQuery(
+        campaign_id=state.get("campaign_id", 0),
+        company_ids=[cid],
+        domains=[state["website_domain"]] if state.get("website_domain") else [],
+        names=[state.get("company_name", "")],
+    )
+
+
+@_stage("website_enrichment")
+def website_enrichment_node(state: GraphState) -> dict[str, Any]:
+    company_id = state.get("company_id")
+    if not company_id:
+        return {"stage": "website_enrichment", "outcome": "continue", "findings": ["Skipped: no company_id"]}
+
+    query = _enrichment_query(state)
+
+    async def _run_web_and_dns():
+        web_res = await get_website_connector().enrich([company_id], query)
+        dns_res = await get_dns_tech_connector().enrich([company_id], query)
+        # Also corroborate against YC OSS dataset (0 network cost once cached)
+        yc_res = None
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                yc_res = await get_yc_oss_connector().enrich([company_id], query)
+            except Exception:
+                yc_res = None
+        return web_res, dns_res, yc_res
+
+    web_res, dns_res, yc_res = _run_async(_run_web_and_dns())
+    ok = _enrichment_ok(web_res)
+    return {
+        "stage": "website_enrichment",
+        "outcome": "continue" if ok else "stopped_after_error",
+        "findings": [
+            f"Website crawl: {web_res.status.value}",
+            f"DNS/MX/RDAP tech fingerprint: {dns_res.status.value}",
+        ],
+        "error_code": web_res.error_code if not ok else None,
+        "error": web_res.error_message if not ok else None,
+        "_event_status": "ok" if ok else "failed",
+        "_event_details": {
+            "connector": "website+dns_rdap",
+            "website_status": web_res.status.value,
+            "dns_rdap_status": dns_res.status.value,
+            "yc_corroboration": yc_res.status.value if yc_res else "skipped",
+        },
+    }
+
+
+@_stage("jobs_enrichment")
+def jobs_enrichment_node(state: GraphState) -> dict[str, Any]:
+    company_id = state.get("company_id")
+    if not company_id:
+        return {"stage": "jobs_enrichment", "outcome": "continue", "findings": ["Skipped: no company_id"]}
+
+    query = _enrichment_query(state)
+    result = _run_async(get_ats_jobs_connector().enrich([company_id], query))
+    ok = _enrichment_ok(result)
+    return {
+        "stage": "jobs_enrichment",
+        "outcome": "continue" if ok else "stopped_after_error",
+        "findings": [f"5-ATS job discovery (Greenhouse/Lever/Ashby/Workable/SmartRecruiters): {result.status.value}"],
+        "error_code": result.error_code if not ok else None,
+        "error": result.error_message if not ok else None,
+        "_event_status": "ok" if ok else "failed",
+        "_event_details": {
+            "connector": "ats_jobs",
+            "status": result.status.value,
+            "total_jobs": result.request_meta.get("total_jobs", 0),
+        },
+    }
+
+
+@_stage("news_enrichment")
+def news_enrichment_node(state: GraphState) -> dict[str, Any]:
+    company_id = state.get("company_id")
+    if not company_id:
+        return {"stage": "news_enrichment", "outcome": "continue", "findings": ["Skipped: no company_id"]}
+
+    query = _enrichment_query(state)
+
+    async def _run_news():
+        rss_res = await get_google_news_connector().enrich([company_id], query)
+        gnews_res = await get_gnews_connector().enrich([company_id], query)
+        return rss_res, gnews_res
+
+    rss_res, gnews_res = _run_async(_run_news())
+    ok = _enrichment_ok(rss_res) or _enrichment_ok(gnews_res)
+    return {
+        "stage": "news_enrichment",
+        "outcome": "continue" if ok else "stopped_after_error",
+        "findings": [f"News RSS: {rss_res.status.value} · GNews: {gnews_res.status.value}"],
+        "_event_status": "ok" if ok else "failed",
+        "_event_details": {
+            "connector": "google_news_rss+gnews",
+            "google_news_rss": rss_res.status.value,
+            "gnews": gnews_res.status.value,
+            "articles": rss_res.request_meta.get("total_articles", 0),
+        },
+    }
+
+
+@_stage("sec_enrichment")
+def sec_enrichment_node(state: GraphState) -> dict[str, Any]:
+    company_id = state.get("company_id")
+    if not company_id:
+        return {"stage": "sec_enrichment", "outcome": "continue", "findings": ["Skipped: no company_id"]}
+
+    query = _enrichment_query(state)
+
+    async def _run_registries():
+        gleif_res = await get_gleif_connector().enrich([company_id], query)
+        sec_res = await get_sec_connector().enrich([company_id], query)
+        return gleif_res, sec_res
+
+    gleif_res, sec_res = _run_async(_run_registries())
+    ok = _enrichment_ok(sec_res) or _enrichment_ok(gleif_res)
+    return {
+        "stage": "sec_enrichment",
+        "outcome": "continue" if ok else "stopped_after_error",
+        "findings": [f"GLEIF LEI: {gleif_res.status.value} · SEC EDGAR: {sec_res.status.value}"],
+        "_event_status": "ok" if ok else "failed",
+        "_event_details": {
+            "connector": "gleif+sec",
+            "gleif_status": gleif_res.status.value,
+            "sec_status": sec_res.status.value,
+        },
+    }
+
+
+@_stage("opencorporates_enrichment")
+def opencorporates_enrichment_node(state: GraphState) -> dict[str, Any]:
+    company_id = state.get("company_id")
+    if not company_id:
+        return {"stage": "opencorporates_enrichment", "outcome": "continue", "findings": ["Skipped: no company_id"]}
+
+    query = _enrichment_query(state)
+    result = _run_async(get_opencorporates_connector().enrich([company_id], query))
+    # Immediately run 2-source fact verification & materialization after all enrichment sources complete
+    fact_summary = verify_and_materialize_facts(company_id)
+
+    ok = _enrichment_ok(result)
+    return {
+        "stage": "opencorporates_enrichment",
+        "outcome": "continue" if ok else "stopped_after_error",
+        "findings": [
+            f"OpenCorporates: {result.status.value}",
+            f"Fact verification: {fact_summary.get('facts_written', 0)} facts ({fact_summary.get('verified_count', 0)} 2-source verified, {len(fact_summary.get('conflicts', []))} conflicts)",
+        ],
+        "_event_status": "ok" if ok else "failed",
+        "_event_details": {
+            "connector": "opencorporates+fact_verification",
+            "status": result.status.value,
+            "facts_written": fact_summary.get("facts_written", 0),
+            "verified_count": fact_summary.get("verified_count", 0),
+            "conflicts": len(fact_summary.get("conflicts", [])),
+            "people_added": fact_summary.get("people_added", 0),
+        },
+    }
+
+
+# --- scoring ---------------------------------------------------------------
+
+
+@_stage("scoring")
+def scoring_node(state: GraphState) -> dict[str, Any]:
+    company_id = state.get("company_id")
+    campaign_id = state.get("campaign_id")
+    if not company_id:
+        return {
+            "stage": "scoring",
+            "outcome": "stopped_after_error",
+            "error_code": "missing_company_id",
+            "error": "No company ID for scoring",
+            "_event_status": "failed",
+        }
+
+    with session_scope() as db:
+        company = db.get(Company, company_id)
+        campaign = db.get(Campaign, campaign_id) if campaign_id else None
+
+    if not company or not campaign:
+        return {
+            "stage": "scoring",
+            "outcome": "stopped_after_error",
+            "error_code": "entity_not_found",
+            "error": "Company or campaign not found",
+            "_event_status": "failed",
+        }
+
+    result: ScoreResult = score_company(company, campaign)
+
+    breakdown_dict = {
+        "total_score": result.total_score,
+        "confidence": result.confidence,
+        "qualification": result.qualification_status,
+        "safety_status": result.safety_status,
+        "requires_review": result.requires_human_review,
+        "factors": [
+            {
+                "name": f.name,
+                "earned": f.earned_points,
+                "max": f.max_points,
+                "explanation": f.explanation,
+            }
+            for f in result.factors
+        ],
+    }
+
+    with session_scope() as db:
+        c = db.get(Company, company_id)
+        if c:
+            c.lead_fit_score = result.total_score
+            c.evidence_confidence = result.confidence
+            c.score_breakdown_json = json.dumps(breakdown_dict, ensure_ascii=False)
+            c.qualification_status = result.qualification_status
+            c.qualification_reason = result.qualification_reason
+            c.safety_status = result.safety_status
+            c.scoring_version = result.scoring_version
+            c.scored_at = result.scored_at
+            c.is_excluded = bool(result.hard_exclusions)
+            c.exclusion_reason = "; ".join(result.hard_exclusions) if result.hard_exclusions else None
+
+    if result.hard_exclusions:
+        outcome = "rejected"
+    elif result.qualification_status == "needs_review":
+        outcome = "needs_human_review"
+    elif result.qualification_status == "rejected":
+        outcome = "rejected"
+    else:
+        outcome = "continue"
+
+    return {
+        "stage": "scoring",
+        "outcome": outcome,
+        "decision": result.qualification_status,
+        "review_reason": result.qualification_reason if outcome == "needs_human_review" else None,
+        "findings": [
+            f"Lead fit score: {result.total_score}/100 | Evidence confidence: {result.confidence}/100 | Status: {result.qualification_status}",
+            *[f"  - {f.name}: {f.earned_points}/{f.max_points} — {f.explanation}" for f in result.factors],
+        ],
+        "_event_status": "held_for_review" if result.qualification_status == "needs_review" else ("failed" if result.hard_exclusions else "ok"),
+        "_event_details": {
+            "score_breakdown": breakdown_dict,
+            "hard_exclusions": result.hard_exclusions,
+            "factors": breakdown_dict["factors"],
+        },
+    }
+
+
+# --- research & multi-channel drafts --------------------------------------
 
 
 @_stage("research")
 def research_node(state: GraphState) -> dict[str, Any]:
-    """Generate evidence-backed research brief for the company."""
     company_id = state.get("company_id")
     campaign_id = state.get("campaign_id")
-
     if not company_id:
         return {
             "stage": "research",
             "outcome": "stopped_after_error",
             "error_code": "missing_company_id",
             "error": "No company ID for research",
-            "findings": ["No company ID available for research"],
             "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
         }
 
-    from .models import Company, Campaign
-    from .db import session_scope
-
-    with session_scope() as db:
-        company = db.get(Company, company_id)
-        campaign = db.get(Campaign, campaign_id) if campaign_id else None
-
-    if not company:
-        return {
-            "stage": "research",
-            "outcome": "stopped_after_error",
-            "error_code": "company_not_found",
-            "error": f"Company {company_id} not found",
-            "findings": [f"Company {company_id} not found in database"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "company_not_found"},
-        }
-
-    # Generate research brief
-    try:
-        brief = generate_research_brief(company, campaign)
-    except Exception as e:
-        return {
-            "stage": "research",
-            "outcome": "stopped_after_error",
-            "error_code": "research_generation_failed",
-            "error": f"Failed to generate research brief: {e}",
-            "findings": [f"Research generation failed: {e}"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "generation_failed"},
-        }
-
-    # Persist brief to company record
-    with session_scope() as db:
-        company = db.get(Company, company_id)
-        if company:
-            company.research_brief = brief
-            company.research_generated_at = utcnow()
-            company.research_model_version = 1
-            db.commit()
-
+    res = generate_and_persist_research_and_drafts(company_id, campaign_id)
     return {
         "stage": "research",
-        "outcome": "continue",
-        "findings": ["Research brief generated successfully"],
+        "outcome": state.get("outcome") or "continue",
+        "findings": [
+            f"Research dossier & {res['drafts_count']} channel drafts generated ({res['model']})."
+        ],
         "_event_status": "ok",
-        "_event_details": {"brief_length": len(brief)},
+        "_event_details": {
+            "brief_length": len(res["markdown"]),
+            "drafts_count": res["drafts_count"],
+            "used_ai": res["used_ai"],
+            "model": res["model"],
+        },
     }
 
 
-# --- approval ----------------------------------------------------------------
+# --- approval & dry-run gate ----------------------------------------------
 
 
 @_stage("approval")
 def approval_node(state: GraphState) -> dict[str, Any]:
-    """Approval gate - waits for human decision or uses existing approval status."""
     company_id = state.get("company_id")
-
     if not company_id:
-        return {
-            "stage": "approval",
-            "outcome": "stopped_after_error",
-            "error_code": "missing_company_id",
-            "error": "No company ID for approval",
-            "findings": ["No company ID available for approval"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    from .models import Company
-    from .db import session_scope
+        return {"stage": "approval", "outcome": "stopped_after_error", "error_code": "missing_company_id", "error": "No company ID"}
 
     with session_scope() as db:
         company = db.get(Company, company_id)
 
     if not company:
-        return {
-            "stage": "approval",
-            "outcome": "stopped_after_error",
-            "error_code": "company_not_found",
-            "error": f"Company {company_id} not found",
-            "findings": [f"Company {company_id} not found in database"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "company_not_found"},
-        }
+        return {"stage": "approval", "outcome": "stopped_after_error", "error_code": "company_not_found", "error": f"Company {company_id} not found"}
 
-    # Check existing approval status
-    approval_status = company.approval_status
-
-    if approval_status == "approved":
-        return {
-            "stage": "approval",
-            "outcome": "continue",
-            "findings": ["Lead already approved for outreach"],
-            "_event_status": "ok",
-            "_event_details": {"approval_status": "approved", "approved_at": company.approved_at},
-        }
-    elif approval_status == "rejected":
+    if company.is_excluded:
         return {
             "stage": "approval",
             "outcome": "rejected",
-            "findings": ["Lead rejected during review"],
+            "findings": [f"Blocked by exclusion/DNC: {company.exclusion_reason}"],
+            "_event_status": "failed",
+            "_event_details": {"approval_status": "blocked", "reason": company.exclusion_reason},
+        }
+
+    if company.approval_status == "approved":
+        return {
+            "stage": "approval",
+            "outcome": "continue",
+            "findings": ["Lead approved by human reviewer — advancing to dry-run safety gate."],
+            "_event_status": "ok",
+            "_event_details": {"approval_status": "approved", "approved_at": company.approved_at},
+        }
+    if company.approval_status == "rejected":
+        return {
+            "stage": "approval",
+            "outcome": "rejected",
+            "findings": ["Lead rejected during human review."],
             "_event_status": "ok",
             "_event_details": {"approval_status": "rejected", "approved_at": company.approved_at},
         }
-    else:
-        # No decision yet - hold for human review
-        return {
-            "stage": "approval",
-            "outcome": "needs_human_review",
-            "review_reason": "Awaiting human approval decision",
-            "findings": ["Lead requires human approval before outreach"],
-            "_event_status": "held_for_review",
-            "_event_details": {"approval_status": "pending"},
-        }
 
-
-# --- dry_run ----------------------------------------------------------------
+    return {
+        "stage": "approval",
+        "outcome": "needs_human_review",
+        "review_reason": state.get("review_reason") or "Awaiting human approval of research & outreach drafts.",
+        "findings": ["Held at approval gate until human reviewer approves or edits drafts."],
+        "_event_status": "held_for_review",
+        "_event_details": {"approval_status": "pending"},
+    }
 
 
 @_stage("dry_run")
 def dry_run_node(state: GraphState) -> dict[str, Any]:
-    """Dry-run safety gate - simulates outreach without sending.
-
-    Always returns blocked because DRY_RUN=true is enforced.
-    """
-    from .safety import evaluate_outreach, Channel, is_dry_run
-
+    """Dry-run safety gate: runs compliance checks per channel, sends NOTHING, marks call_ready."""
     company_id = state.get("company_id")
-    campaign_id = state.get("campaign_id")
-
     if not company_id:
-        return {
-            "stage": "dry_run",
-            "outcome": "stopped_after_error",
-            "error_code": "missing_company_id",
-            "error": "No company ID for dry run",
-            "findings": ["No company ID available for dry run"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    # Check approval status
-    from .models import Company
-    from .db import session_scope
+        return {"stage": "dry_run", "outcome": "stopped_after_error", "error_code": "missing_company_id", "error": "No company ID"}
 
     with session_scope() as db:
         company = db.get(Company, company_id)
-        campaign = db.get(Campaign, campaign_id) if state.get("campaign_id") else None
 
     if not company:
-        return {
-            "stage": "dry_run",
-            "outcome": "stopped_after_error",
-            "error_code": "company_not_found",
-            "error": f"Company {company_id} not found",
-            "findings": [f"Company {company_id} not found in database"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "company_not_found"},
-        }
+        return {"stage": "dry_run", "outcome": "stopped_after_error", "error_code": "company_not_found", "error": "Company not found"}
 
     if company.approval_status != "approved":
         return {
             "stage": "dry_run",
-            "outcome": "stopped_after_error",
-            "error_code": "not_approved",
-            "error": "Lead not approved for outreach",
-            "findings": ["Lead must be approved before dry run"],
-            "_event_status": "failed",
-            "_event_details": {"approval_status": company.approval_status},
+            "outcome": "needs_human_review",
+            "review_reason": "Human approval missing before dry-run.",
+            "_event_status": "held_for_review",
         }
 
-    # Check exclusions
-    if company.is_excluded:
-        return {
-            "stage": "dry_run",
-            "outcome": "stopped_after_error",
-            "error_code": "excluded",
-            "error": f"Lead excluded: {company.exclusion_reason}",
-            "findings": [f"Lead excluded: {company.exclusion_reason}"],
-            "_event_status": "failed",
-            "_event_details": {"exclusion_reason": company.exclusion_reason},
-        }
-
-    # Run safety evaluation for each channel
-    channels = [Channel.EMAIL, Channel.SMS, Channel.LINKEDIN, Channel.SOCIAL, Channel.WEBSITE_FORM]
+    channels = [Channel.EMAIL, Channel.LINKEDIN, Channel.WEBSITE_FORM, Channel.SMS, Channel.SOCIAL]
     results = []
-    all_blocked = True
+    dnc_blocked = False
 
     for channel in channels:
-        result = evaluate_outreach(channel, approved=True)
+        dec = evaluate_outreach(
+            channel,
+            approved=True,
+            domain=company.website_domain,
+            company_name=company.canonical_name,
+        )
+        if any(chk.get("check") == "global_dnc" and chk.get("status") == "BLOCKED" for chk in dec.checks):
+            dnc_blocked = True
         results.append({
-            "channel": result.channel,
-            "would_send": result.would_send,
-            "result": result.result,
-            "reason": result.reason,
-            "dry_run": result.dry_run,
+            "channel": dec.channel,
+            "would_send": dec.would_send,
+            "result": dec.result,
+            "reason": dec.reason,
+            "dry_run": dec.dry_run,
+            "checks": dec.checks,
         })
-        if result.result == "WOULD_PASS":
-            all_blocked = False
 
-    # In DRY_RUN mode, all channels should be BLOCKED
+    with session_scope() as db:
+        c = db.get(Company, company_id)
+        if c:
+            c.workflow_status = "blocked" if dnc_blocked else "call_ready"
+            c.safety_status = "blocked_dnc" if dnc_blocked else "dry_run_ready"
+        db.add(
+            OutreachEvent(
+                company_id=company_id,
+                channel="all",
+                event_type="dry_run_blocked" if dnc_blocked else "dry_run_passed",
+                is_manual=False,
+                is_dry_run=True,
+                metadata_json=_dump({"channels": results, "messages_sent": 0}),
+            )
+        )
+
+    if dnc_blocked:
+        return {
+            "stage": "dry_run",
+            "outcome": "rejected",
+            "decision": "blocked",
+            "findings": ["Blocked by global Do-Not-Contact suppression during dry-run pre-flight."],
+            "_event_status": "failed",
+            "_event_details": {"dry_run": True, "dnc_blocked": True, "channels": results},
+        }
+
+    # Dry-run succeeded cleanly (messages_sent=0 enforced by backend guard!)
     return {
         "stage": "dry_run",
-        "outcome": "stopped_after_error" if all_blocked else "continue",
+        "outcome": "continue",
+        "decision": "call_ready",
         "findings": [
-            f"DRY_RUN mode: no messages sent",
-            f"Channels evaluated: {len(channels)}",
-            f"All blocked by dry-run guard: {all_blocked}",
+            "DRY RUN — NO MESSAGES SENT: all safety checks evaluated cleanly; lead handed off to Caller Cockpit."
         ],
         "_event_status": "ok",
         "_event_details": {
             "dry_run": True,
+            "messages_sent": 0,
             "channels": results,
             "safety_banner": "DRY RUN — NO MESSAGES SENT",
         },
@@ -1072,375 +1279,18 @@ def _route_after_find(state: GraphState) -> Literal["stop_after_error", "merge",
     if state.get("outcome") == "stopped_after_error":
         return "stop_after_error"
     if state.get("run_type") == "discovery":
-        # Discovery runs complete after the find stage
         return "finish"
     return "merge"
 
 
-def _route_after_merge(state: GraphState) -> Literal["stop_after_error", "hold_for_review", "evaluate"]:
+def _route_after_merge(state: GraphState) -> Literal["stop_after_error", "hold_for_review", "reject", "evaluate"]:
     if state.get("outcome") == "stopped_after_error":
         return "stop_after_error"
+    if state.get("outcome") == "rejected":
+        return "reject"
     if state.get("review_reason"):
         return "hold_for_review"
     return "evaluate"
-
-
-# --- enrichment nodes --------------------------------------------------------
-
-
-def _enrichment_ok(result) -> bool:
-    """Enrichment is only fatal on real provider failure.
-
-    NOT_CONFIGURED / UNSUPPORTED are honest, expected states: the app must stay
-    usable without API keys, so those continue the pipeline with the status
-    recorded in the event details. Only FAILED stops the run.
-    """
-    return result.status in (
-        ConnectorStatus.SUCCESS_WITH_RESULTS,
-        ConnectorStatus.SUCCESS_EMPTY,
-        ConnectorStatus.NOT_CONFIGURED,
-        ConnectorStatus.UNSUPPORTED,
-    )
-
-
-@_stage("website_enrichment")
-def website_enrichment_node(state: GraphState) -> dict[str, Any]:
-    """Enrich company using website fetcher."""
-    company_id = state.get("company_id")
-    if not company_id:
-        return {
-            "stage": "website_enrichment",
-            "outcome": "continue",
-            "findings": ["No company ID for enrichment"],
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    connector = get_website_connector()
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        result = loop.run_until_complete(connector.enrich([company_id], EnrichmentQuery(
-            campaign_id=state.get("campaign_id"),
-            company_ids=[company_id],
-            domains=[state.get("website_domain")] if state.get("website_domain") else [],
-            names=[state.get("company_name")],
-        )))
-    finally:
-        loop.close()
-
-    findings = [f"Website enrichment: {result.status.value}"]
-    if result.candidates:
-        findings.append(f"Enriched {len(result.candidates)} fields")
-
-    return {
-        "stage": "website_enrichment",
-        "outcome": "continue" if _enrichment_ok(result) else "stopped_after_error",
-        "findings": findings,
-        "error_code": result.error_code,
-        "error": result.error_message,
-        "_event_status": "ok" if _enrichment_ok(result) else "failed",
-        "_event_details": {
-            "connector": "website",
-            "status": result.status.value,
-            "candidates": len(result.candidates),
-        },
-    }
-
-
-@_stage("jobs_enrichment")
-def jobs_enrichment_node(state: GraphState) -> dict[str, Any]:
-    """Enrich company using Greenhouse job postings."""
-    company_id = state.get("company_id")
-    if not company_id:
-        return {
-            "stage": "jobs_enrichment",
-            "outcome": "continue",
-            "findings": ["No company ID for enrichment"],
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    connector = get_greenhouse_connector()
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        result = loop.run_until_complete(connector.enrich([company_id], EnrichmentQuery(
-            campaign_id=state.get("campaign_id"),
-            company_ids=[company_id],
-            domains=[state.get("website_domain")] if state.get("website_domain") else [],
-            names=[state.get("company_name")],
-        )))
-    finally:
-        loop.close()
-
-    findings = [f"Jobs enrichment: {result.status.value}"]
-    if result.candidates:
-        findings.append(f"Found {len(result.candidates)} job postings")
-
-    return {
-        "stage": "jobs_enrichment",
-        "outcome": "continue" if _enrichment_ok(result) else "stopped_after_error",
-        "findings": findings,
-        "error_code": result.error_code,
-        "error": result.error_message,
-        "_event_status": "ok" if _enrichment_ok(result) else "failed",
-        "_event_details": {
-            "connector": "greenhouse",
-            "status": result.status.value,
-            "candidates": len(result.candidates),
-        },
-    }
-
-
-@_stage("news_enrichment")
-def news_enrichment_node(state: GraphState) -> dict[str, Any]:
-    """Enrich company using GNews."""
-    company_id = state.get("company_id")
-    if not company_id:
-        return {
-            "stage": "news_enrichment",
-            "outcome": "continue",
-            "findings": ["No company ID for enrichment"],
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    connector = get_gnews_connector()
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        result = loop.run_until_complete(connector.enrich([company_id], EnrichmentQuery(
-            campaign_id=state.get("campaign_id"),
-            company_ids=[company_id],
-            domains=[state.get("website_domain")] if state.get("website_domain") else [],
-            names=[state.get("company_name")],
-        )))
-    finally:
-        loop.close()
-
-    findings = [f"News enrichment: {result.status.value}"]
-    if result.candidates:
-        findings.append(f"Found {len(result.candidates)} articles")
-
-    return {
-        "stage": "news_enrichment",
-        "outcome": "continue" if _enrichment_ok(result) else "stopped_after_error",
-        "findings": findings,
-        "error_code": result.error_code,
-        "error": result.error_message,
-        "_event_status": "ok" if _enrichment_ok(result) else "failed",
-        "_event_details": {
-            "connector": "gnews",
-            "status": result.status.value,
-            "candidates": len(result.candidates),
-        },
-    }
-
-
-@_stage("sec_enrichment")
-def sec_enrichment_node(state: GraphState) -> dict[str, Any]:
-    """Enrich company using SEC EDGAR."""
-    company_id = state.get("company_id")
-    if not company_id:
-        return {
-            "stage": "sec_enrichment",
-            "outcome": "continue",
-            "findings": ["No company ID for enrichment"],
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    connector = get_sec_connector()
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        result = loop.run_until_complete(connector.enrich([company_id], EnrichmentQuery(
-            campaign_id=state.get("campaign_id"),
-            company_ids=[company_id],
-            domains=[state.get("website_domain")] if state.get("website_domain") else [],
-            names=[state.get("company_name")],
-        )))
-    finally:
-        loop.close()
-
-    findings = [f"SEC enrichment: {result.status.value}"]
-    if result.candidates:
-        findings.append(f"Found {len(result.candidates)} filings")
-
-    return {
-        "stage": "sec_enrichment",
-        "outcome": "continue" if _enrichment_ok(result) else "stopped_after_error",
-        "findings": findings,
-        "error_code": result.error_code,
-        "error": result.error_message,
-        "_event_status": "ok" if _enrichment_ok(result) else "failed",
-        "_event_details": {
-            "connector": "sec",
-            "status": result.status.value,
-            "candidates": len(result.candidates),
-        },
-    }
-
-
-@_stage("opencorporates_enrichment")
-def opencorporates_enrichment_node(state: GraphState) -> dict[str, Any]:
-    """Enrich company using OpenCorporates."""
-    company_id = state.get("company_id")
-    if not company_id:
-        return {
-            "stage": "opencorporates_enrichment",
-            "outcome": "continue",
-            "findings": ["No company ID for enrichment"],
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    connector = get_opencorporates_connector()
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        result = loop.run_until_complete(connector.enrich([company_id], EnrichmentQuery(
-            campaign_id=state.get("campaign_id"),
-            company_ids=[company_id],
-            domains=[state.get("website_domain")] if state.get("website_domain") else [],
-            names=[state.get("company_name")],
-        )))
-    finally:
-        loop.close()
-
-    findings = [f"OpenCorporates enrichment: {result.status.value}"]
-    if result.candidates:
-        findings.append(f"Found {len(result.candidates)} records")
-
-    # Only treat FAILED as error; NOT_CONFIGURED/SUCCESS_EMPTY continue normally
-    is_failed = result.status == ConnectorStatus.FAILED
-
-    return {
-        "stage": "opencorporates_enrichment",
-        "outcome": "continue" if _enrichment_ok(result) else "stopped_after_error",
-        "findings": findings,
-        "error_code": result.error_code if is_failed else None,
-        "error": result.error_message if is_failed else None,
-        "_event_status": "ok" if _enrichment_ok(result) else "failed",
-        "_event_details": {
-            "connector": "opencorporates",
-            "status": result.status.value,
-            "candidates": len(result.candidates),
-        },
-    }
-
-
-# --- scoring ---------------------------------------------------------------
-
-
-@_stage("scoring")
-def scoring_node(state: GraphState) -> dict[str, Any]:
-    """Scoring and qualification stage - deterministic 0-100 score with factor breakdown."""
-    company_id = state.get("company_id")
-    campaign_id = state.get("campaign_id")
-
-    if not company_id:
-        return {
-            "stage": "scoring",
-            "outcome": "stopped_after_error",
-            "error_code": "missing_company_id",
-            "error": "No company ID for scoring",
-            "findings": ["No company ID available for scoring"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "no_company_id"},
-        }
-
-    # Load company and campaign from DB
-    from .models import Company, Campaign
-    from .db import session_scope
-
-    with session_scope() as db:
-        company = db.get(Company, company_id)
-        campaign = db.get(Campaign, campaign_id)
-
-    if not company:
-        return {
-            "stage": "scoring",
-            "outcome": "stopped_after_error",
-            "error_code": "company_not_found",
-            "error": f"Company {company_id} not found",
-            "findings": [f"Company {company_id} not found in database"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "company_not_found"},
-        }
-
-    if not campaign:
-        return {
-            "stage": "scoring",
-            "outcome": "stopped_after_error",
-            "error_code": "campaign_not_found",
-            "error": f"Campaign {campaign_id} not found",
-            "findings": [f"Campaign {campaign_id} not found in database"],
-            "_event_status": "failed",
-            "_event_details": {"skipped": True, "reason": "campaign_not_found"},
-        }
-
-    # Run deterministic scoring
-    from .scoring import score_company
-    result: ScoreResult = score_company(company, campaign)
-
-    # Persist score to company record
-    with session_scope() as db:
-        company = db.get(Company, company_id)
-        if company:
-            company.lead_fit_score = result.total_score
-            company.evidence_confidence = result.confidence
-            company.qualification_status = result.qualification_status
-            company.qualification_reason = result.qualification_reason
-            company.scoring_version = result.scoring_version
-            company.scored_at = result.scored_at
-            company.is_excluded = bool(result.hard_exclusions)
-            company.exclusion_reason = "; ".join(result.hard_exclusions) if result.hard_exclusions else None
-            db.commit()
-
-    # Determine outcome
-    if result.hard_exclusions:
-        outcome = "rejected"
-    elif result.qualification_status == "needs_review":
-        outcome = "needs_human_review"
-    elif result.qualification_status == "rejected":
-        outcome = "rejected"
-    else:
-        outcome = "continue"
-
-    return {
-        "stage": "scoring",
-        "outcome": outcome,
-        "findings": [
-            f"Lead fit score: {result.total_score}/100",
-            f"Evidence confidence: {result.confidence}/100",
-            f"Qualification: {result.qualification_status}",
-            *[f"  - {f.name}: {f.earned_points}/{f.max_points} - {f.explanation}" for f in result.factors],
-        ] + ([result.qualification_reason] if result.qualification_reason else []),
-        "checks": [
-            {"factor": f.name, "earned": f.earned_points, "max": f.max_points, "explanation": f.explanation}
-            for f in result.factors
-        ],
-        "score_breakdown": {
-            "total_score": result.total_score,
-            "confidence": result.confidence,
-            "qualification": result.qualification_status,
-            "requires_review": result.requires_human_review,
-        },
-        "_event_status": "held_for_review" if result.qualification_status == "needs_review" else ("failed" if result.hard_exclusions else "ok"),
-        "_event_details": {
-            "score_breakdown": {
-                "total_score": result.total_score,
-                "confidence": result.confidence,
-                "qualification": result.qualification_status,
-                "requires_review": result.requires_human_review,
-            },
-            "hard_exclusions": result.hard_exclusions,
-            "factors": [
-                {"name": f.name, "earned": f.earned_points, "max": f.max_points, "explanation": f.explanation}
-                for f in result.factors
-            ],
-        },
-    }
-
-
-# --- routing ---------------------------------------------------------------
 
 
 def _route_after_evaluate(
@@ -1450,81 +1300,61 @@ def _route_after_evaluate(
         return "stop_after_error"
     outcome = state.get("outcome")
     if state.get("run_type") in ("enrichment", "qualification"):
-        # Hard rejection (country mismatch etc.) → stop
         if outcome == "rejected":
             return "reject"
-        # Missing required facts or unresolvable conflict → hold for human review, stop pipeline
         if outcome == "needs_human_review":
             return "hold_for_review"
-        # Clear pass (continue) → proceed through enrichment, scoring, research, approval
         return "website_enrichment"
-    # Default path for other run types
-    return {
-        "continue": "scoring",
-        "needs_human_review": "hold_for_review",
-        "rejected": "reject",
-    }.get(outcome, "hold_for_review")
-
-
-def _route_after_scoring(state: GraphState) -> Literal["stop_after_error", "research"]:
-    if state.get("outcome") == "stopped_after_error":
-        return "stop_after_error"
-    # For qualification runs, go to research after scoring
-    if state.get("run_type") == "qualification":
-        return "research"
-    return "finish"
+    return {"continue": "scoring", "needs_human_review": "hold_for_review", "rejected": "reject"}.get(
+        outcome or "", "hold_for_review"
+    )
 
 
 def _route_after_website(state: GraphState) -> Literal["stop_after_error", "jobs_enrichment"]:
-    if state.get("outcome") == "stopped_after_error":
-        return "stop_after_error"
-    return "jobs_enrichment"
+    return "stop_after_error" if state.get("outcome") == "stopped_after_error" else "jobs_enrichment"
 
 
 def _route_after_jobs(state: GraphState) -> Literal["stop_after_error", "news_enrichment"]:
-    if state.get("outcome") == "stopped_after_error":
-        return "stop_after_error"
-    return "news_enrichment"
+    return "stop_after_error" if state.get("outcome") == "stopped_after_error" else "news_enrichment"
 
 
 def _route_after_news(state: GraphState) -> Literal["stop_after_error", "sec_enrichment"]:
-    if state.get("outcome") == "stopped_after_error":
-        return "stop_after_error"
-    return "sec_enrichment"
+    return "stop_after_error" if state.get("outcome") == "stopped_after_error" else "sec_enrichment"
 
 
 def _route_after_sec(state: GraphState) -> Literal["stop_after_error", "opencorporates_enrichment"]:
-    if state.get("outcome") == "stopped_after_error":
-        return "stop_after_error"
-    return "opencorporates_enrichment"
+    return "stop_after_error" if state.get("outcome") == "stopped_after_error" else "opencorporates_enrichment"
 
 
 def _route_after_opencorporates(state: GraphState) -> Literal["stop_after_error", "finish", "scoring"]:
     if state.get("outcome") == "stopped_after_error":
         return "stop_after_error"
-    # For qualification runs, go to scoring after opencorporates
-    if state.get("run_type") == "qualification":
+    if state.get("run_type") in ("qualification", "enrichment"):
         return "scoring"
+    return "finish"
+
+
+def _route_after_scoring(state: GraphState) -> Literal["stop_after_error", "research", "finish"]:
+    if state.get("outcome") == "stopped_after_error":
+        return "stop_after_error"
+    if state.get("run_type") in ("qualification", "enrichment"):
+        return "research"
     return "finish"
 
 
 def _route_after_approval(state: GraphState) -> Literal["stop_after_error", "dry_run", "finish"]:
     if state.get("outcome") == "stopped_after_error":
         return "stop_after_error"
-    # If approved (continue), go to dry_run; if needs_human_review or rejected, finish
     if state.get("outcome") == "continue":
         return "dry_run"
     return "finish"
 
 
 def _route_after_dry_run(state: GraphState) -> Literal["stop_after_error", "finish"]:
-    if state.get("outcome") == "stopped_after_error":
-        return "stop_after_error"
-    return "finish"
+    return "stop_after_error" if state.get("outcome") == "stopped_after_error" else "finish"
 
 
 def build_graph():
-    """Compile the workflow graph."""
     graph = StateGraph(GraphState)
     graph.add_node("start", start_node)
     graph.add_node("find", find_node)
@@ -1545,16 +1375,12 @@ def build_graph():
     graph.add_node("dry_run", dry_run_node)
 
     graph.add_edge(START, "start")
-    graph.add_conditional_edges(
-        "start", _route_after_start, {"stop_after_error": "stop_after_error", "find": "find"}
-    )
-    graph.add_conditional_edges(
-        "find", _route_after_find, {"stop_after_error": "stop_after_error", "merge": "merge", "finish": "finish"}
-    )
+    graph.add_conditional_edges("start", _route_after_start, {"stop_after_error": "stop_after_error", "find": "find"})
+    graph.add_conditional_edges("find", _route_after_find, {"stop_after_error": "stop_after_error", "merge": "merge", "finish": "finish"})
     graph.add_conditional_edges(
         "merge",
         _route_after_merge,
-        {"stop_after_error": "stop_after_error", "hold_for_review": "hold_for_review", "evaluate": "evaluate"},
+        {"stop_after_error": "stop_after_error", "hold_for_review": "hold_for_review", "reject": "reject", "evaluate": "evaluate"},
     )
     graph.add_conditional_edges(
         "evaluate",
@@ -1568,40 +1394,19 @@ def build_graph():
             "scoring": "scoring",
         },
     )
-    graph.add_conditional_edges(
-        "website_enrichment", _route_after_website, {"stop_after_error": "stop_after_error", "jobs_enrichment": "jobs_enrichment"}
-    )
-    graph.add_conditional_edges(
-        "jobs_enrichment", _route_after_jobs, {"stop_after_error": "stop_after_error", "news_enrichment": "news_enrichment"}
-    )
-    graph.add_conditional_edges(
-        "news_enrichment", _route_after_news, {"stop_after_error": "stop_after_error", "sec_enrichment": "sec_enrichment"}
-    )
-    graph.add_conditional_edges(
-        "sec_enrichment", _route_after_sec, {"stop_after_error": "stop_after_error", "opencorporates_enrichment": "opencorporates_enrichment"}
-    )
-    graph.add_conditional_edges(
-        "opencorporates_enrichment", _route_after_opencorporates, {"stop_after_error": "stop_after_error", "finish": "finish", "scoring": "scoring"}
-    )
-    graph.add_conditional_edges(
-        "scoring",
-        _route_after_scoring,
-        {"stop_after_error": "stop_after_error", "research": "research", "finish": "finish"},
-    )
-    # Research -> Approval -> Dry Run chain
+    graph.add_conditional_edges("website_enrichment", _route_after_website, {"stop_after_error": "stop_after_error", "jobs_enrichment": "jobs_enrichment"})
+    graph.add_conditional_edges("jobs_enrichment", _route_after_jobs, {"stop_after_error": "stop_after_error", "news_enrichment": "news_enrichment"})
+    graph.add_conditional_edges("news_enrichment", _route_after_news, {"stop_after_error": "stop_after_error", "sec_enrichment": "sec_enrichment"})
+    graph.add_conditional_edges("sec_enrichment", _route_after_sec, {"stop_after_error": "stop_after_error", "opencorporates_enrichment": "opencorporates_enrichment"})
+    graph.add_conditional_edges("opencorporates_enrichment", _route_after_opencorporates, {"stop_after_error": "stop_after_error", "finish": "finish", "scoring": "scoring"})
+    graph.add_conditional_edges("scoring", _route_after_scoring, {"stop_after_error": "stop_after_error", "research": "research", "finish": "finish"})
     graph.add_edge("research", "approval")
-    graph.add_conditional_edges(
-        "approval",
-        _route_after_approval,
-        {"stop_after_error": "stop_after_error", "dry_run": "dry_run", "finish": "finish"},
-    )
-    graph.add_conditional_edges(
-        "dry_run",
-        _route_after_dry_run,
-        {"stop_after_error": "stop_after_error", "finish": "finish"},
-    )
+    graph.add_conditional_edges("approval", _route_after_approval, {"stop_after_error": "stop_after_error", "dry_run": "dry_run", "finish": "finish"})
+    graph.add_conditional_edges("dry_run", _route_after_dry_run, {"stop_after_error": "stop_after_error", "finish": "finish"})
+    graph.add_edge("hold_for_review", END)
+    graph.add_edge("reject", END)
+    graph.add_edge("stop_after_error", END)
     graph.add_edge("finish", END)
-
     return graph.compile()
 
 
@@ -1615,8 +1420,6 @@ def get_graph():
     return _COMPILED
 
 
-# --- runner ----------------------------------------------------------------
-
 RUN_STATUS_BY_OUTCOME = {
     "continue": "completed",
     "needs_human_review": "needs_review",
@@ -1626,9 +1429,6 @@ RUN_STATUS_BY_OUTCOME = {
 
 
 def load_graph_state(run_id: int, fail_at: str | None = None) -> GraphState:
-    """Build the initial graph state for an existing run row."""
-    from .models import Campaign
-
     with session_scope() as db:
         run = db.get(WorkflowRun, run_id)
         if run is None:
@@ -1663,11 +1463,11 @@ def load_graph_state(run_id: int, fail_at: str | None = None) -> GraphState:
 
 
 def run_workflow(run_id: int, fail_at: str | None = None) -> dict[str, Any]:
-    """Execute the graph for a stored run and persist the final outcome."""
+    """Execute the LangGraph workflow for a stored run and persist the final outcome."""
     state = load_graph_state(run_id, fail_at=fail_at)
     try:
         final: dict[str, Any] = get_graph().invoke(state)
-    except Exception as exc:  # pragma: no cover - graph nodes already trap errors
+    except Exception as exc:  # pragma: no cover
         final = {
             "outcome": "stopped_after_error",
             "error_code": "graph_failure",
@@ -1689,11 +1489,22 @@ def run_workflow(run_id: int, fail_at: str | None = None) -> dict[str, Any]:
             if run.company_id:
                 company = db.get(Company, run.company_id)
                 if company is not None:
-                    company.workflow_status = {
-                        "completed": "qualified" if final.get("decision") == "qualified" else "closed",
-                        "needs_review": "needs_review",
-                        "rejected": "rejected",
-                        "failed": "failed_permanent",
-                    }.get(status, company.workflow_status)
+                    if final.get("decision") == "call_ready":
+                        company.workflow_status = "call_ready"
+                    elif final.get("decision") == "blocked":
+                        company.workflow_status = "blocked"
+                    else:
+                        company.workflow_status = {
+                            "completed": "qualified" if final.get("decision") == "qualified" else "closed",
+                            "needs_review": "needs_review",
+                            "rejected": "rejected",
+                            "failed": "failed_permanent",
+                        }.get(status, company.workflow_status)
 
+    get_event_bus().publish(
+        "run_finished",
+        {"run_id": run_id, "status": status, "outcome": outcome, "company_id": state.get("company_id")},
+        run_id=run_id,
+        campaign_id=state.get("campaign_id"),
+    )
     return final

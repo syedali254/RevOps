@@ -1,11 +1,11 @@
-"""SQLite engine, session factory and initialisation."""
+"""SQLite engine, session factory, safe additive schema migration, and initialisation."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -25,6 +25,8 @@ def _sqlite_engine(url: str) -> Engine:
         def _fk_on(dbapi_connection, _record):  # pragma: no cover - trivial
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
     return engine
@@ -57,11 +59,39 @@ def session_scope() -> Iterator[Session]:
         db.close()
 
 
+def _migrate_sqlite_columns() -> None:
+    """Safely add newly introduced columns to existing SQLite tables without data loss."""
+    if not str(engine.url).startswith("sqlite"):
+        return
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table_name, table in Base.metadata.tables.items():
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+            for col in table.columns:
+                if col.name not in existing_cols:
+                    col_type = col.type.compile(engine.dialect)
+                    default_clause = ""
+                    if not col.nullable:
+                        if col_type.upper().startswith("INT"):
+                            default_clause = " DEFAULT 0"
+                        elif col_type.upper().startswith("BOOL"):
+                            default_clause = " DEFAULT 0"
+                        else:
+                            default_clause = " DEFAULT ''"
+                    conn.execute(
+                        text(f'ALTER TABLE "{table_name}" ADD COLUMN "{col.name}" {col_type}{default_clause}')
+                    )
+
+
 def init_db() -> None:
-    """Create every table. Idempotent."""
+    """Create every table and apply safe additive column migrations. Idempotent."""
     from . import models  # noqa: F401  (register mappings)
 
     Base.metadata.create_all(bind=engine)
+    _migrate_sqlite_columns()
 
 
 def drop_db() -> None:

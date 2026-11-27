@@ -1,18 +1,19 @@
-"""Exa.ai Search API connector for company discovery (fallback).
+"""Exa.ai Neural Search API connector for entity-filtered company discovery.
 
 Docs: https://docs.exa.ai/
+Uses Exa's category="company" / neural search with aggregator exclusions,
+SQLite caching (6h), and strict entity hygiene filtering.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import urllib.parse
-from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
 
+from ..cache import cache_get, cache_set, get_rate_limiter, make_cache_key
 from .base import (
     BaseConnector,
     CandidateCompany,
@@ -23,15 +24,22 @@ from .base import (
     EnrichmentQuery,
     is_configured,
 )
+from .entity_hygiene import (
+    AGGREGATOR_AND_NON_COMPANY_DOMAINS,
+    clean_company_name,
+    is_valid_company_candidate,
+    normalize_domain,
+)
+
+
+_EXA_EXCLUDE_DOMAINS = sorted(list(AGGREGATOR_AND_NON_COMPANY_DOMAINS))[:35]
 
 
 class ExaSearchConnector(BaseConnector):
-    """Exa Search API connector for company discovery (fallback).
-
-    Exa provides AI-powered search with good coverage for business/tech companies.
-    """
+    """Exa.ai company discovery connector with neural company category & caching."""
 
     BASE_URL = "https://api.exa.ai/search"
+    CACHE_TTL = 6 * 3600
 
     def __init__(
         self,
@@ -62,6 +70,7 @@ class ExaSearchConnector(BaseConnector):
                 headers={
                     "Content-Type": "application/json",
                     "Accept": "application/json",
+                    "x-api-key": self.api_key or "",
                     "Authorization": f"Bearer {self.api_key}" if self.api_key else "",
                 },
             )
@@ -73,84 +82,56 @@ class ExaSearchConnector(BaseConnector):
             self._client = None
 
     def _build_query(self, query: DiscoveryQuery) -> str:
-        """Build an Exa search query from campaign criteria."""
-        parts = []
-
-        # Sector/industry keywords
-        if query.sectors:
-            sector_terms = " OR ".join(f'"{s}"' for s in query.sectors[:3])
-            parts.append(f"({sector_terms})")
-
-        # Country
-        if query.countries:
-            country_terms = " OR ".join(f'"{c}"' for c in query.countries)
-            parts.append(f"({country_terms})")
-
-        # Company size hints
-        if query.employee_min is not None or query.employee_max is not None:
-            size_parts = []
-            if query.employee_min is not None:
-                size_parts.append(f"{query.employee_min}+ employees")
-            if query.employee_max is not None:
-                size_parts.append(f"up to {query.employee_max} employees")
-            if size_parts:
-                parts.append(" ".join(size_parts))
-
-        # Add B2B technology context
-        parts.append("B2B technology company")
-
-        return " ".join(parts)
+        sectors = ", ".join(query.sectors[:3]) if query.sectors else "B2B SaaS software"
+        country = query.countries[0] if query.countries else "United States"
+        size_hint = ""
+        if query.employee_min and query.employee_max:
+            size_hint = f" with {query.employee_min} to {query.employee_max} employees"
+        return f"B2B {sectors} technology company headquartered in {country}{size_hint} offering enterprise software platform"
 
     def _parse_results(self, data: dict[str, Any], query: DiscoveryQuery) -> list[CandidateCompany]:
-        """Parse Exa API response into CandidateCompany records."""
-        candidates = []
+        candidates: list[CandidateCompany] = []
+        seen_domains: set[str] = set()
 
-        results = data.get("results", [])
-        for idx, result in enumerate(results[: query.max_results]):
-            url = result.get("url", "")
-            title = result.get("title", "")
-            text = result.get("text", "")
+        for idx, result in enumerate(data.get("results", [])):
+            url = str(result.get("url") or "").strip()
+            title = str(result.get("title") or "").strip()
+            text = str(result.get("text") or "").strip()
+            domain = normalize_domain(url)
+            name = clean_company_name(title, domain)
 
-            # Extract domain from URL
-            domain = None
-            if url:
-                try:
-                    parsed = urllib.parse.urlparse(url)
-                    domain = parsed.netloc.lower()
-                    if domain.startswith("www."):
-                        domain = domain[4:]
-                except Exception:
-                    pass
+            ok, _reason = is_valid_company_candidate(name, domain, url)
+            if not ok or not domain or domain in seen_domains:
+                continue
+            seen_domains.add(domain)
 
-            # Heuristic: use title as company name
-            name = title.split(" - ")[0].split(" | ")[0].strip()
-            if not name:
-                name = title[:100]
-
-            candidate = CandidateCompany(
-                name=name,
-                website_domain=domain,
-                country=None,
-                sector=None,
-                employee_min=None,
-                employee_max=None,
-                source_url=url,
-                snippet=text[:500] if text else None,
-                provider_meta={
-                    "exa_result_index": idx,
-                    "exa_url": url,
-                    "exa_title": title,
-                    "exa_score": result.get("score"),
-                },
+            candidates.append(
+                CandidateCompany(
+                    name=name,
+                    website_domain=domain,
+                    country=None,
+                    sector=None,
+                    employee_min=None,
+                    employee_max=None,
+                    source_url=url,
+                    snippet=text[:500] if text else None,
+                    provider_meta={
+                        "exa_result_index": idx,
+                        "exa_url": url,
+                        "exa_title": title,
+                        "exa_score": result.get("score"),
+                    },
+                )
             )
-            candidates.append(candidate)
+            if len(candidates) >= query.max_results:
+                break
 
         return candidates
 
     async def discover(self, query: DiscoveryQuery) -> ConnectorResult:
-        """Discover candidate companies using Exa Search."""
+        search_query = self._build_query(query)
         request_meta = {
-            "query_text": self._build_query(query),
+            "query_text": search_query,
             "max_results": query.max_results,
             "fixture_mode": False,
         }
@@ -164,31 +145,37 @@ class ExaSearchConnector(BaseConnector):
                 request_meta=request_meta,
             )
 
-        search_query = self._build_query(query)
+        cache_k = make_cache_key("exa", self.BASE_URL, {"q": search_query, "n": min(query.max_results, 12)})
+        cached = cache_get(cache_k)
+        if cached and isinstance(cached.get("payload"), dict):
+            data = cached["payload"]
+            candidates = self._parse_results(data, query)
+            return self._make_result(
+                status=ConnectorStatus.SUCCESS_WITH_RESULTS if candidates else ConnectorStatus.SUCCESS_EMPTY,
+                candidates=candidates,
+                raw_response=data,
+                request_meta={**request_meta, "cached": True},
+            )
+
         payload = {
             "query": search_query,
-            "type": "neural",  # neural search for better relevance
-            "num_results": min(query.max_results, 10),
-            "include_domains": [],
-            "exclude_domains": [],
-            "start_crawl_date": None,
-            "end_crawl_date": None,
+            "type": "auto",
+            "category": "company",
+            "numResults": min(max(query.max_results, 10), 12),
+            "excludeDomains": _EXA_EXCLUDE_DOMAINS,
         }
 
         last_error: Optional[Exception] = None
-
         for attempt in range(self.max_retries + 1):
             try:
+                await get_rate_limiter().wait("exa")
                 client = await self._get_client()
                 response = await client.post(self.BASE_URL, json=payload)
 
                 if response.status_code == 429:
-                    last_error = httpx.HTTPStatusError(
-                        "Rate limited", request=response.request, response=response
-                    )
+                    last_error = httpx.HTTPStatusError("Rate limited", request=response.request, response=response)
                     await asyncio.sleep(2**attempt)
                     continue
-
                 if response.status_code == 401:
                     return self._make_result(
                         status=ConnectorStatus.FAILED,
@@ -197,38 +184,22 @@ class ExaSearchConnector(BaseConnector):
                         error_message="Invalid or expired EXA_API_KEY",
                         request_meta=request_meta,
                     )
-
                 if response.status_code >= 500:
-                    last_error = httpx.HTTPStatusError(
-                        f"Server error: {response.status_code}",
-                        request=response.request,
-                        response=response,
-                    )
+                    last_error = httpx.HTTPStatusError(f"Server error: {response.status_code}", request=response.request, response=response)
                     await asyncio.sleep(2**attempt)
                     continue
 
                 response.raise_for_status()
                 data = response.json()
-
+                cache_set(cache_k, "exa", self.BASE_URL, data, ttl_seconds=self.CACHE_TTL)
                 candidates = self._parse_results(data, query)
-
                 return self._make_result(
-                    status=(
-                        ConnectorStatus.SUCCESS_WITH_RESULTS
-                        if candidates
-                        else ConnectorStatus.SUCCESS_EMPTY
-                    ),
+                    status=ConnectorStatus.SUCCESS_WITH_RESULTS if candidates else ConnectorStatus.SUCCESS_EMPTY,
                     candidates=candidates,
                     raw_response=data,
                     request_meta=request_meta,
                 )
-
-            except httpx.TimeoutException as exc:
-                last_error = exc
-                if attempt < self.max_retries:
-                    await asyncio.sleep(2**attempt)
-                continue
-            except httpx.RequestError as exc:
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
                 last_error = exc
                 if attempt < self.max_retries:
                     await asyncio.sleep(2**attempt)
@@ -237,7 +208,6 @@ class ExaSearchConnector(BaseConnector):
                 last_error = exc
                 break
 
-        # All retries exhausted
         return self._make_result(
             status=ConnectorStatus.FAILED,
             candidates=[],
@@ -247,7 +217,6 @@ class ExaSearchConnector(BaseConnector):
         )
 
     async def enrich(self, company_ids: list[int], query: EnrichmentQuery) -> ConnectorResult:
-        """Exa Search does not support enrichment."""
         return self._make_result(
             status=ConnectorStatus.UNSUPPORTED,
             candidates=[],
@@ -256,16 +225,12 @@ class ExaSearchConnector(BaseConnector):
         )
 
 
-# Singleton instance for app lifetime
 _exa_connector: Optional[ExaSearchConnector] = None
 
 
 def get_exa_connector() -> ExaSearchConnector:
-    """Get or create the Exa Search connector singleton."""
     global _exa_connector
     if _exa_connector is None:
         api_key = os.getenv("EXA_API_KEY", "").strip()
-        _exa_connector = ExaSearchConnector(
-            api_key=api_key if api_key else None,
-        )
+        _exa_connector = ExaSearchConnector(api_key=api_key if api_key else None)
     return _exa_connector

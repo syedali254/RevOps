@@ -5,20 +5,26 @@ import type { CampaignSettings } from './types';
 export type Tone = 'ok' | 'warn' | 'danger' | 'neutral' | 'muted';
 
 const STATUS_TONE: Record<string, Tone> = {
-  // run / company workflow states
   completed: 'ok',
   qualified: 'ok',
+  call_ready: 'ok',
+  dry_run_ready: 'ok',
+  verified: 'ok',
+  approved: 'ok',
+  configured: 'ok',
   needs_review: 'warn',
   needs_human_review: 'warn',
+  conflicting: 'warn',
+  supported: 'neutral',
   running: 'neutral',
+  enriching: 'neutral',
   rejected: 'neutral',
   failed: 'danger',
   failed_permanent: 'danger',
   blocked: 'danger',
-  // stage event states
+  blocked_dnc: 'danger',
   ok: 'ok',
   held_for_review: 'warn',
-  // source states
   success_with_results: 'ok',
   success_empty: 'muted',
   not_configured: 'muted',
@@ -29,13 +35,22 @@ const STATUS_TONE: Record<string, Tone> = {
 const STATUS_LABEL: Record<string, string> = {
   completed: 'Completed',
   qualified: 'Qualified',
+  call_ready: 'Call ready',
+  dry_run_ready: 'Dry-run ready',
+  verified: '2-source verified',
+  supported: 'Supported',
+  conflicting: 'Conflict',
+  approved: 'Approved',
+  configured: 'Live',
   needs_review: 'Needs review',
   needs_human_review: 'Needs human review',
   running: 'Running',
+  enriching: 'Enriching',
   rejected: 'Rejected',
   failed: 'Failed',
   failed_permanent: 'Failed (permanent)',
   blocked: 'Blocked',
+  blocked_dnc: 'DNC blocked',
   ok: 'OK',
   held_for_review: 'Held for review',
   success_with_results: 'Results returned',
@@ -143,12 +158,14 @@ export function summarizeSettings(settings: CampaignSettings | undefined): strin
 
 export function employeeRange(min: number | null, max: number | null): string {
   if (min == null && max == null) return 'Unknown';
-  if (min != null && max != null) return `${min}–${max}`;
+  if (min != null && max != null) {
+    if (min === max) return `~${min}`;
+    return `${min}–${max}`;
+  }
   if (min != null) return `${min}+`;
   return `≤${max}`;
 }
 
-/** Short, safe excerpt of a long detail string. */
 export function truncate(text: string, max = 160): string {
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
@@ -158,20 +175,65 @@ export function getQualificationLabel(status: string | null): string {
   if (!status) return 'Unknown';
   return status
     .split('_')
-    .map(s => s.charAt(0).toUpperCase() + s.slice(1))
+    .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
     .join(' ');
 }
 
 export function getStatusColor(status: string | null): 'ok' | 'warn' | 'danger' | 'muted' {
   if (!status) return 'muted';
   const s = status.toLowerCase();
-  if (['qualified', 'completed', 'ok', 'success_with_results', 'approved'].includes(s)) return 'ok';
-  if (['needs_review', 'needs_human_review', 'held_for_review', 'pending', 'success_empty', 'not_configured', 'unsupported'].includes(s)) return 'warn';
-  if (['rejected', 'failed', 'failed_permanent', 'blocked', 'error'].includes(s)) return 'danger';
+  if (['qualified', 'completed', 'ok', 'success_with_results', 'approved', 'verified', 'call_ready', 'dry_run_ready'].includes(s)) return 'ok';
+  if (['needs_review', 'needs_human_review', 'held_for_review', 'pending', 'conflicting', 'success_empty', 'not_configured', 'unsupported'].includes(s)) return 'warn';
+  if (['rejected', 'failed', 'failed_permanent', 'blocked', 'blocked_dnc', 'error'].includes(s)) return 'danger';
   return 'muted';
 }
 
 export function formatScore(score: number | null): string {
   if (score === null || score === undefined) return '—';
   return String(score);
+}
+
+/** Ensure domain strings always open as valid absolute https:// URLs. */
+export function toExternalUrl(domainOrUrl: string | null | undefined): string {
+  if (!domainOrUrl) return '#';
+  const trimmed = domainOrUrl.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+/** Compute real live local time & call-window suitability for a prospect's IANA timezone. */
+export function getProspectLocalClock(timezoneName: string | null | undefined): {
+  timeLabel: string;
+  isBusinessHours: boolean;
+  windowLabel: string;
+} | null {
+  if (!timezoneName) return null;
+  try {
+    const now = new Date();
+    const formatted = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezoneName,
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    }).format(now);
+    const hourStr = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezoneName,
+      hour: 'numeric',
+      hour12: false,
+    }).format(now);
+    const dayStr = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezoneName,
+      weekday: 'short',
+    }).format(now);
+    const hour = Number(hourStr);
+    const isWeekday = !['Sat', 'Sun'].includes(dayStr);
+    const isBusinessHours = isWeekday && hour >= 9 && hour < 17;
+    return {
+      timeLabel: formatted,
+      isBusinessHours,
+      windowLabel: isBusinessHours ? 'Good call window (9–5 local)' : 'Outside local business hours',
+    };
+  } catch {
+    return null;
+  }
 }

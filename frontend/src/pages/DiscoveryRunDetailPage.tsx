@@ -250,16 +250,43 @@ export function DiscoveryRunDetailPage() {
           </Table>
         </Panel>
 
-        <Panel title="Companies discovered" className="mt-5">
+        <Panel title="Companies discovered" className="lg:col-span-3 mt-5">
           {run.companies_created === 0 ? (
             <EmptyState
               title="No companies created"
               description="This discovery run did not create any new company records."
             />
           ) : (
-            <p className="text-sm text-ink-muted mb-3">
-              Click a company to view its evidence and source records.
-            </p>
+            <div className="space-y-2">
+              <p className="text-sm text-ink-muted">
+                Click any discovered account to open its Caller Cockpit & evidence dossier.
+              </p>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {run.events
+                  .filter((e) => e.stage === 'find')
+                  .flatMap(
+                    (e) =>
+                      (e.details.created_companies as Array<{
+                        id: number;
+                        name: string;
+                        domain: string | null;
+                        provider?: string;
+                      }>) ?? [],
+                  )
+                  .map((c) => (
+                    <Link
+                      key={c.id}
+                      to={`/campaigns/${run.campaign_id}/companies/${c.id}`}
+                      className="rounded-md border border-line bg-surface-muted p-3 transition-colors hover:border-accent-500 hover:bg-surface"
+                    >
+                      <p className="text-sm font-medium text-ink">{c.name}</p>
+                      <p className="mt-0.5 font-mono text-xs text-ink-subtle">
+                        {c.domain ?? 'No domain'} {c.provider ? `· ${c.provider}` : ''}
+                      </p>
+                    </Link>
+                  ))}
+              </div>
+            </div>
           )}
         </Panel>
       </div>

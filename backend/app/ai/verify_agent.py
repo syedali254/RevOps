@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, Optional
 
 from ..ai.groq_client import get_groq_service
